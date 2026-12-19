@@ -25,7 +25,12 @@ stage=checkout
 trap 'report_failure "$LINENO"' ERR
 mkdir "$work/build" dist
 cp -a packaging/archlinux/. "$work/build/"
-base=$(sed -n 's/^_commit=//p' "$work/build/PKGBUILD")
+target=${SPX_TARGET:-kernel}
+case "$target" in
+observe) base=d2d015477aefb81c9cc1cd11d59dd8fc5f766316 ;;
+kernel) base=$(sed -n 's/^_commit=//p' "$work/build/PKGBUILD") ;;
+*) exit 2 ;;
+esac
 [[ $base =~ ^[a-f0-9]{40}$ ]]
 
 # Use a fresh repository to avoid including the workflow commit in the tree
@@ -65,7 +70,7 @@ rm "$rootfs"
 stage=container
 docker run --rm -i --security-opt no-new-privileges \
     --mount "type=bind,source=$work/build,target=/build" \
-    -e "ALARM_MIRROR=$verified" "$image" /bin/bash -euo pipefail 2>&1 <<'CONTAINER' | tee "$work/build.log"
+    -e "ALARM_MIRROR=$verified" -e "SPX_TARGET=$target" "$image" /bin/bash -euo pipefail 2>&1 <<'CONTAINER' | tee "$work/build.log"
 trap 'echo "Container setup or kernel build failed at line $LINENO"' ERR
 printf 'Server = https://%s/$arch/$repo\n' "$ALARM_MIRROR" > /etc/pacman.d/mirrorlist
 pacman-key --init
@@ -81,6 +86,9 @@ cd /build
 runuser -u builder -- bash -euo pipefail <<'BUILDER'
 trap 'echo "Kernel recipe or bundle failed at line $LINENO"' ERR
 export MAKEFLAGS="-j$(nproc)" PKGEXT=.pkg.tar.xz
+if [[ $SPX_TARGET == observe ]]; then
+    exec bash -euo pipefail observe/build.sh
+fi
 makepkg --cleanbuild --noconfirm
 cmp config src/linux/.config
 release=$(cat src/linux/include/config/kernel.release)
@@ -108,7 +116,11 @@ BUILDER
 CONTAINER
 
 stage=artifacts
-cp build/{*.pkg.tar.xz,trial-build.tar.zst,build-info.txt} "$GITHUB_WORKSPACE/dist/"
+if [[ $target == observe ]]; then
+    cp build/{spx_bcm_observe.ko,imports.txt,build-info.txt} "$GITHUB_WORKSPACE/dist/"
+else
+    cp build/{*.pkg.tar.xz,trial-build.tar.zst,build-info.txt} "$GITHUB_WORKSPACE/dist/"
+fi
 {
     echo "source $base"
     echo "workflow $GITHUB_SHA"
@@ -116,5 +128,9 @@ cp build/{*.pkg.tar.xz,trial-build.tar.zst,build-info.txt} "$GITHUB_WORKSPACE/di
     cat rootfs.sha256
 } >> "$GITHUB_WORKSPACE/dist/build-info.txt"
 cd "$GITHUB_WORKSPACE/dist"
-sha256sum ./*.pkg.tar.xz trial-build.tar.zst build-info.txt > SHA256SUMS
+if [[ $target == observe ]]; then
+    sha256sum spx_bcm_observe.ko imports.txt build-info.txt > SHA256SUMS
+else
+    sha256sum ./*.pkg.tar.xz trial-build.tar.zst build-info.txt > SHA256SUMS
+fi
 cat build-info.txt SHA256SUMS

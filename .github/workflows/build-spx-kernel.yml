@@ -4,6 +4,17 @@ on:
   push:
     branches: ['spx/sleep-*']
   workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        options: [kernel, observe]
+        default: kernel
+        description: Build the trial kernel or only its baseline vote observer
+
+env:
+  # A normal push keeps building the kernel. Request just the diagnostic
+  # with the exact [spx-observe] marker on a dedicated commit.
+  SPX_TARGET: ${{ inputs.target || (contains(github.event.head_commit.message, '[spx-observe]') && 'observe' || 'kernel') }}
 
 permissions:
   contents: read
@@ -23,7 +34,7 @@ jobs:
           sparse-checkout: |
             .github
             packaging/archlinux
-      - name: Build the pinned modular kernel on Arch Linux ARM
+      - name: Build the selected kernel target on Arch Linux ARM
         run: .github/build-spx-kernel.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -50,8 +61,19 @@ jobs:
         working-directory: dist
         run: |
           sha256sum --check SHA256SUMS
-          gh release create "spx-sleep-$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" \
+          if [[ $SPX_TARGET == observe ]]; then
+            prefix=spx-observe
+            title="Surface Pro X read-only BCM observer"
+            notes="One-shot diagnostic module for the exact perf-20261101 baseline only."
+            assets=(./spx_bcm_observe.ko ./imports.txt)
+          else
+            prefix=spx-sleep
+            title="Surface Pro X sleep trial"
+            notes="Experimental modular kernel for a one-shot trial only. No firmware, boot entry or initramfs."
+            assets=(./*.pkg.tar.xz ./trial-build.tar.zst)
+          fi
+          gh release create "$prefix-$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Surface Pro X sleep trial ${GITHUB_SHA:0:12}" \
-            --notes "Experimental modular kernel for a one-shot trial only. No firmware, boot entry or initramfs. Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            ./*.pkg.tar.xz ./trial-build.tar.zst ./build-info.txt ./SHA256SUMS
+            --title "$title ${GITHUB_SHA:0:12}" \
+            --notes "$notes Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "${assets[@]}" ./build-info.txt ./SHA256SUMS
