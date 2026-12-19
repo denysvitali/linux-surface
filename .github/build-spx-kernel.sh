@@ -4,6 +4,25 @@
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && $(uname -m) == aarch64 ]]
 work=$(mktemp -d "$RUNNER_TEMP/spx.XXXXXXXX")
+report_failure() {
+    local line=$1
+    echo "::error::SPX kernel CI failed in $stage at line $line"
+    if [[ -s $work/build.log ]]; then
+        # The build container only sees public inputs. Keep its last error
+        # visible in the check even without an authenticated log viewer.
+        python3 - "$work/build.log" <<'PY'
+import re
+import sys
+from collections import deque
+with open(sys.argv[1], errors='replace') as log:
+    tail = ''.join(deque(log, 24))[-2600:]
+tail = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', tail)
+print('::error::' + tail.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))
+PY
+    fi
+}
+stage=checkout
+trap 'report_failure "$LINENO"' ERR
 mkdir "$work/build" dist
 cp -a packaging/archlinux/. "$work/build/"
 base=$(sed -n 's/^_commit=//p' "$work/build/PKGBUILD")
@@ -20,6 +39,7 @@ git -C "$work/source" archive --prefix=linux/ "$base" |
 
 # Use the upstream Arch Linux ARM build key, pinned independently of the
 # mirror. Verify the signed rootfs before importing it into Docker.
+stage=bootstrap
 cd "$work"
 keyrev=ae2857c9688a4bf41b0e26358aeb3ee096baee66
 curl -fsSL --retry 3 -o archlinuxarm.gpg \
@@ -34,14 +54,16 @@ for mirror in ca.us.mirror.archlinuxarm.org de3.mirror.archlinuxarm.org; do
         break
     fi
 done
-: "${verified:?no verified Arch Linux ARM rootfs}"
+[[ -n ${verified:-} ]]
 sha256sum "$rootfs" > rootfs.sha256
 image=$(docker import "$rootfs")
 rm "$rootfs"
 
 # No host devices, credentials or Docker socket are passed to the build.
+stage=container
 docker run --rm -i --mount "type=bind,source=$work/build,target=/build" \
-    -e "ALARM_MIRROR=$verified" "$image" /bin/bash -euo pipefail <<'CONTAINER'
+    -e "ALARM_MIRROR=$verified" "$image" /bin/bash -euo pipefail 2>&1 <<'CONTAINER' | tee "$work/build.log"
+trap 'echo "Container setup or kernel build failed at line $LINENO"' ERR
 printf 'Server = https://%s/$arch/$repo\n' "$ALARM_MIRROR" > /etc/pacman.d/mirrorlist
 pacman-key --init
 pacman-key --populate archlinuxarm
@@ -50,6 +72,7 @@ useradd -m builder
 chown -R builder:builder /build
 cd /build
 runuser -u builder -- bash -euo pipefail <<'BUILDER'
+trap 'echo "Kernel recipe or bundle failed at line $LINENO"' ERR
 export MAKEFLAGS="-j$(nproc)" PKGEXT=.pkg.tar.xz
 makepkg --cleanbuild --noconfirm
 cmp config src/linux/.config
@@ -64,7 +87,7 @@ grep -Fxq "usr/lib/modules/$release/extra/spx_dp0_enable.ko" package.list
 grep -Fxq "usr/lib/modules/$release/extra/spx_timer_storm.ko" package.list
 if grep -E '/(venus-enc|ipa|wcd934x-wdsp)\.ko$' package.list; then exit 1; fi
 
-# Keep the raw inputs trial.py compares byte-for-byte with the signed-off
+# Keep the raw inputs trial.py compares byte-for-byte with the pinned
 # recipe and package. Never export the full build tree or the unsafe encoder.
 cd src
 {
@@ -77,6 +100,7 @@ cd src
 BUILDER
 CONTAINER
 
+stage=artifacts
 cp build/{*.pkg.tar.xz,trial-build.tar.zst,build-info.txt} "$GITHUB_WORKSPACE/dist/"
 {
     echo "source $base"
