@@ -63,13 +63,18 @@ rm "$rootfs"
 
 # No host devices, credentials or Docker socket are passed to the build.
 stage=container
-docker run --rm -i --mount "type=bind,source=$work/build,target=/build" \
+docker run --rm -i --security-opt no-new-privileges \
+    --mount "type=bind,source=$work/build,target=/build" \
     -e "ALARM_MIRROR=$verified" "$image" /bin/bash -euo pipefail 2>&1 <<'CONTAINER' | tee "$work/build.log"
 trap 'echo "Container setup or kernel build failed at line $LINENO"' ERR
 printf 'Server = https://%s/$arch/$repo\n' "$ALARM_MIRROR" > /etc/pacman.d/mirrorlist
 pacman-key --init
 pacman-key --populate archlinuxarm
-pacman -Syu --noconfirm --needed base-devel bc cpio gettext libelf dtc perl python tar xz zstd openssl flex bison kmod
+# The hosted ARM runner denies the nested Landlock ruleset. Limit the
+# exception to pacman's downloader in this disposable container. Retain
+# the alpm user, syscall filter, signature verification and Docker isolation.
+pacman -Syu --disable-sandbox-filesystem --noconfirm --needed \
+    base-devel bc cpio gettext libelf dtc perl python tar xz zstd openssl flex bison kmod
 useradd -m builder
 chown -R builder:builder /build
 cd /build
