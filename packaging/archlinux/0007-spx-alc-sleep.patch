@@ -1,0 +1,156 @@
+Subject: [PATCH] interconnect: qcom: test the SPX boot ALC request in s2idle
+
+The SC8180X Surface Pro X APPS voter retains ALC at 0x2000000f while
+other memory requests drop to zero. No Linux consumer owns this BCM.
+Cache a sleep release paired with the existing wake request only for
+the opt-in system sleep test. Do not change the active request. Remove
+the pair on resume and log the readback. Trace successful single pairs
+through the existing rpmh_flush dynamic debug selector.
+
+Link: https://lore.kernel.org/r/20261123210146.1465862-1-mick@yoxcu.de
+
+diff --git a/drivers/interconnect/qcom/bcm-voter.c b/drivers/interconnect/qcom/bcm-voter.c
+--- a/drivers/interconnect/qcom/bcm-voter.c
++++ b/drivers/interconnect/qcom/bcm-voter.c
+@@ -11,11 +11,16 @@
+ #include <linux/platform_device.h>
+ #include <linux/suspend.h>
+ 
++#include <soc/qcom/cmd-db.h>
+ #include <soc/qcom/rpmh.h>
+ #include <soc/qcom/tcs.h>
+ 
+ #include "bcm-voter.h"
+ #include "icc-rpmh.h"
++
++static bool spx_alc_sleep;
++module_param(spx_alc_sleep, bool, 0444);
++MODULE_PARM_DESC(spx_alc_sleep, "Trial the Surface Pro X ALC sleep vote during s2idle");
+ 
+ static LIST_HEAD(bcm_voters);
+ static DEFINE_MUTEX(bcm_voter_lock);
+@@ -28,6 +33,7 @@
+  * @commit_list: list containing bcms to be committed to hardware
+  * @ws_list: list containing bcms that have different wake/sleep votes
+  * @voter_node: list of bcm voters
++ * @spx_alc_addr: armed Surface Pro X ALC address, or zero
+  * @tcs_wait: mask for which buckets require TCS completion
+  */
+ struct bcm_voter {
+@@ -37,6 +43,7 @@
+ 	struct list_head commit_list;
+ 	struct list_head ws_list;
+ 	struct list_head voter_node;
++	u32 spx_alc_addr;
+ 	u32 tcs_wait;
+ };
+ 
+@@ -384,6 +391,7 @@
+ 	if (!voter)
+ 		return -ENOMEM;
+ 
++	platform_set_drvdata(pdev, voter);
+ 	voter->dev = &pdev->dev;
+ 	voter->np = np;
+ 
+@@ -400,6 +408,80 @@
+ 
+ 	return 0;
+ }
++
++/* Only change the previously observed, otherwise unowned SPX ALC vote. */
++static int spx_alc_suspend_late(struct device *dev)
++{
++	struct bcm_voter *voter = dev_get_drvdata(dev);
++	struct tcs_cmd cmd = {};
++	int ret;
++
++	if (!spx_alc_sleep || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
++	    !of_machine_is_compatible("microsoft,surface-pro-x") ||
++	    !of_machine_is_compatible("qcom,sc8180x") ||
++	    strcmp(dev_name(dev), "18200000.rsc:bcm-voter"))
++		return 0;
++
++	if (cmd_db_read_slave_id("ALC") != CMD_DB_HW_BCM)
++		return -ENODEV;
++	cmd.addr = cmd_db_read_addr("ALC");
++	if (cmd.addr != 0x50010)
++		return -ENODEV;
++
++	ret = rpmh_read(dev, &cmd);
++	if (ret)
++		return ret;
++	if (cmd.data != BCM_TCS_CMD(false, true, 0, 15)) {
++		dev_err(dev, "SPX ALC unexpected vote %#x, refusing trial\n", cmd.data);
++		return -EINVAL;
++	}
++
++	/*
++	 * Use single commands: the next ICC commit invalidates batch votes.
++	 * Stage the original wake value first. Neither call sends an AMC.
++	 */
++	cmd.data |= BCM_TCS_CMD_COMMIT_MASK;
++	ret = rpmh_write(dev, RPMH_WAKE_ONLY_STATE, &cmd, 1);
++	if (ret)
++		return ret;
++
++	cmd.data = BCM_TCS_CMD(true, false, 0, 0);
++	ret = rpmh_write(dev, RPMH_SLEEP_STATE, &cmd, 1);
++	if (ret)
++		return ret;
++
++	voter->spx_alc_addr = cmd.addr;
++	dev_info(dev, "SPX ALC staged for s2idle at %#x\n", cmd.addr);
++	return 0;
++}
++
++static int spx_alc_resume_early(struct device *dev)
++{
++	struct bcm_voter *voter = dev_get_drvdata(dev);
++	struct tcs_cmd cmd = { .addr = voter->spx_alc_addr };
++	int ret;
++
++	if (!cmd.addr)
++		return 0;
++
++	/* Equal sleep/wake data removes the pair from subsequent idle sets. */
++	cmd.data = BCM_TCS_CMD(true, true, 0, 15);
++	ret = rpmh_write(dev, RPMH_SLEEP_STATE, &cmd, 1);
++	if (ret)
++		return ret;
++	voter->spx_alc_addr = 0;
++
++	ret = rpmh_read(dev, &cmd);
++	if (ret)
++		return ret;
++	dev_info(dev, "SPX ALC after wake %#x\n", cmd.data);
++	return cmd.data == BCM_TCS_CMD(false, true, 0, 15) ? 0 : -EIO;
++}
++
++static const struct dev_pm_ops spx_bcm_pm_ops = {
++	.suspend_late = spx_alc_suspend_late,
++	.resume_early = spx_alc_resume_early,
++};
+ 
+ static const struct of_device_id bcm_voter_of_match[] = {
+ 	{ .compatible = "qcom,bcm-voter" },
+@@ -411,6 +493,7 @@
+ 	.probe = qcom_icc_bcm_voter_probe,
+ 	.driver = {
+ 		.name		= "bcm_voter",
++		.pm		= pm_sleep_ptr(&spx_bcm_pm_ops),
+ 		.of_match_table = bcm_voter_of_match,
+ 	},
+ };
+diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -507,6 +507,8 @@
+ 				  p->wake_val);
+ 		if (ret)
+ 			goto exit;
++		pr_debug("%s: queued RPMH req: a:%#x s:%#x w:%#x\n",
++			 __func__, p->addr, p->sleep_val, p->wake_val);
+ 	}
+ 
+ 	ctrlr->dirty = false;
