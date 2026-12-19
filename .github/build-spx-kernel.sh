@@ -45,11 +45,13 @@ keyrev=ae2857c9688a4bf41b0e26358aeb3ee096baee66
 curl -fsSL --retry 3 -o archlinuxarm.gpg \
     "https://raw.githubusercontent.com/archlinuxarm/PKGBUILDs/$keyrev/core/archlinuxarm-keyring/archlinuxarm.gpg"
 echo '6ce771e853f04a38a5b533cb33e61f877b9b06b58b6db051eb8a15d737a2332f  archlinuxarm.gpg' | sha256sum -c -
+# The upstream .gpg is ASCII-armored. gpgv needs a binary keyring.
+gpg --batch --dearmor --output archlinuxarm-binary.gpg archlinuxarm.gpg
 rootfs=ArchLinuxARM-aarch64-latest.tar.gz
 for mirror in ca.us.mirror.archlinuxarm.org de3.mirror.archlinuxarm.org; do
     if curl -fsSL --retry 2 --max-time 600 -o "$rootfs" "https://$mirror/os/$rootfs" &&
        curl -fsSL --retry 2 -o "$rootfs.sig" "https://$mirror/os/$rootfs.sig" &&
-       gpgv --keyring "$work/archlinuxarm.gpg" "$rootfs.sig" "$rootfs"; then
+       gpgv --keyring "$work/archlinuxarm-binary.gpg" "$rootfs.sig" "$rootfs"; then
         verified=$mirror
         break
     fi
