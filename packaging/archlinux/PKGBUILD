@@ -1,0 +1,129 @@
+# Pinned spx/next plus the fast rear lens, retained audio, SDSP storm and
+# decoder candidates. The base already includes OV13858 and OV7251 changes.
+# Use trial.py's release convention (LOCALVERSION=+).
+# Build verification only: do NOT install over the running release. Boot payloads
+# are installed by trial.py, which keeps the baseline and recovery gates.
+# The kernel CI archives _commit and builds this recipe on native Arch Linux ARM.
+pkgname=linux-spx-mainline
+_commit=20c34494e31b8cb410a65007c5b412d5a9c34e7b
+pkgver=7.3rc2.20261219
+pkgrel=1
+pkgdesc='Surface Pro X mainline kernel, modules and DTB (verification build)'
+arch=('aarch64')
+url='https://github.com/linux-surface/kernel'
+license=('GPL-2.0-only')
+makedepends=('bc' 'cpio' 'gettext' 'libelf' 'dtc' 'perl' 'python' 'tar' 'xz' 'zstd' 'openssl' 'flex' 'bison' 'kmod')
+options=('!strip' '!debug' '!lto')
+source=("linux-spx-${_commit:0:12}.tar.zst"
+        '0001-spx-fast-focus.patch'
+        '0002-spx-pcm-cursor.patch'
+        '0002-spx-retained-pcm.patch'
+        '0003-spx-dp-disable.patch'
+        '0005-spx-pcie-retention.patch'
+        '0006-spx-bcm-sleep-debug.patch'
+        'fastrpc-sdsp-probe-quarantine.patch'
+        'venus-decoder-fault-20261130-0001.patch'
+        'venus-decoder-fault-20261130-0002.patch'
+        'venus-decoder-fault-20261130-drc-cap-return.patch'
+        'venus-decoder-fault-20261130-flush.patch'
+        'venus-decoder-vp9-eos.patch'
+        'spx_dp0_enable.c'
+        'spx-dp0.dtso'
+        'spx_timer_storm.c'
+        'config')
+sha256sums=('SKIP'
+            '661b429077fd548e34813f73cbc1a303e63a7723d2227a68ce035dce9565e0fc'
+            '6ca9f6acb131ff15629174e3f5d9ab16b5d2b733372cde4ed8b365c6b4b67808'
+            '11a0492bab08c42d9a727794605d3eb708db6d0f58912d1aba6531ceeb702f69'
+            '74c4b06c4869ab36f9179706ce76db4967da6a2d51b26f5acee5586280e27020'
+            '840d92bdf24c16b8d9a2356c5892335bd1c000f844041117d180d957368fc697'
+            'e56b998240c2eb55ff46a912eae56d54a55f85dbe221ecbc4b812d7d045fce44'
+            '3bcb77f2cfaed723b26e1880e3723559ccd4e0bd58e34b290c4360ed441a9941'
+            '973cb3c6a212dbe02bc00354824465b4260863905279d54f32e36b5a17be8960'
+            'ce1e1aa5e680449685a509da3774a5de68f8c6ff8c60a1aeaca9131dd09af379'
+            'a52f92cd72abfc616a59e59d2136cc61e3d07510b3b5dcc7c6b777fd69f976fa'
+            'cc126ac8b0e826eacb32a3a3a03f83b1b925b5b4e7e0f05f2140bbb598be9cab'
+            'afa3ad7731106f19845943dcc5ad27fc78f1530dd54a66dd440bd2a866c768b4'
+            'd7d07bc59aa842136a744ba9dafdf41c3263781dc763debf989ff05614ec4e68'
+            '3d6c57e0730c19c91e74cd47c3994b617d041b03a2bc3cba4e8dfa4af9655122'
+            '65e1ef2b36652d522ba4a741c2aa7f3a833f78fa2df3ce0c739d06a0f30f1345'
+            '5476472836cbb30e3faaa7cafbd261d183f54617d2b07945e7f39ebd97abd806')
+
+prepare() {
+  local file key
+  cd linux
+  for file in "${source[@]}"; do
+    if [[ $file == *.patch ]]; then
+      patch -Np1 --fuzz=0 -i "../$file" || return 1
+    fi
+  done
+  cp ../config .config
+  make olddefconfig
+  ./scripts/diffconfig ../config .config
+  cmp ../config .config || return 1
+  # Dependencies must not silently drop the delivery or performance options.
+  for key in QCOM_ICC_BWMON ZRAM OVERLAY_FS BLK_DEV_LOOP VIDEO_V4L2LOOPBACK \
+             USB_VIDEO_CLASS EXFAT_FS USB_ACM USB_SERIAL_FTDI_SIO USB_SERIAL_CP210X \
+             USB_SERIAL_CH341 USB_SERIAL_PL2303 VIDEO_QCOM_VENUS QCOM_FASTRPC \
+             SURFACE_AGGREGATOR_USBC; do
+    grep -qx "CONFIG_$key=m" .config || return 1
+  done
+  for key in TRANSPARENT_HUGEPAGE_MADVISE ZRAM_BACKEND_ZSTD; do
+    grep -qx "CONFIG_$key=y" .config || return 1
+  done
+  for key in DEBUG_VM DEBUG_LIST DEBUG_PREEMPT QCOM_IPA MFD_WCD934X_WDSP; do
+    grep -qx "# CONFIG_$key is not set" .config || return 1
+  done
+}
+
+build() {
+  cd linux
+  make LOCALVERSION=+ DTC_FLAGS=-@ Image modules qcom/sc8180x-surface-pro-x.dtb
+
+  # Build only the two helpers used by the baseline against this exact ABI.
+  local extra="$srcdir/extra"
+  mkdir -p "$extra"
+  cp ../spx_dp0_enable.c ../spx_timer_storm.c "$extra/"
+  scripts/dtc/dtc -I dts -O dtb -o "$extra/dp0.dtbo" ../spx-dp0.dtso
+  python -c 'import sys; print(",".join(map(str, sys.stdin.buffer.read())))' \
+    < "$extra/dp0.dtbo" > "$extra/spx_dp0_dtbo.inc"
+  echo 'obj-m := spx_dp0_enable.o spx_timer_storm.o' > "$extra/Kbuild"
+  make LOCALVERSION=+ M="$extra" modules
+}
+
+check() {
+  cd linux
+  local dtb=arch/arm64/boot/dts/qcom/sc8180x-surface-pro-x.dtb
+  local node helper
+  for node in /soc@0/pmu@90b6400 /soc@0/pmu@90cd000 /remoteproc-slpi \
+              /remoteproc-slpi/glink-edge/fastrpc; do
+    fdtget -p "$dtb" "$node" >/dev/null || return 1
+    [[ $(fdtget -d okay -t s "$dtb" "$node" status) == okay ]] || return 1
+  done
+  node=$(fdtget -t s "$dtb" /__symbols__ spx_cdsp_fastrpc) || return 1
+  [[ $(fdtget -t s "$dtb" "$node" status) == disabled ]] || return 1
+  node=$(fdtget -t s "$dtb" /__symbols__ gpu_opp_table) || return 1
+  [[ $(fdtget -t u "$dtb" "$node/opp-514000000" opp-peak-kBps) == 7216000 ]] || return 1
+  for node in /thermal-zones/cluster{0,1}-thermal/trips/cluster-passive; do
+    [[ $(fdtget -t u "$dtb" "$node" temperature) == 75000 ]] || return 1
+  done
+  for helper in spx_dp0_enable spx_timer_storm; do
+    [[ $(modinfo -F vermagic "$srcdir/extra/$helper.ko") == "$(<include/config/kernel.release) "* ]] || return 1
+  done
+}
+
+package() {
+  cd linux
+  local rel; rel=$(make -s LOCALVERSION=+ kernelrelease)
+  local mod="$pkgdir/usr/lib/modules/$rel"
+  make LOCALVERSION=+ INSTALL_MOD_PATH="$pkgdir/usr" DEPMOD=/doesnt/exist modules_install
+  # The SPX firmware faults on encoder workloads. Do not ship its module.
+  rm "$mod/kernel/drivers/media/platform/qcom/venus/venus-enc.ko"
+  sed -i '\|/venus/venus-enc\.ko$|d' "$mod/modules.order"
+  install -Dm644 -t "$mod/extra" "$srcdir"/extra/{spx_dp0_enable,spx_timer_storm}.ko
+  rm -f "$mod"/build "$mod"/source
+  gzip -9n < arch/arm64/boot/Image > vmlinuz
+  install -Dm644 vmlinuz "$mod/vmlinuz"
+  install -Dm644 arch/arm64/boot/dts/qcom/sc8180x-surface-pro-x.dtb "$mod/dtb/qcom/sc8180x-surface-pro-x.dtb"
+  echo "$pkgname" | install -Dm644 /dev/stdin "$mod/pkgbase"
+}

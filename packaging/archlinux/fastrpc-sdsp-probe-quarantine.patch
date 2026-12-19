@@ -1,0 +1,20 @@
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2929,6 +2929,17 @@
+ 				goto err_put_data;
+ 			}
+ 			err = fastrpc_sdsp_heap_assign(data, &res);
++			if (err == -EBUSY) {
++				/* Keep GLINK's rejected channel open without publishing
++				 * any userspace node or attaching the reserved pool.
++				 * Returning a probe error closes the endpoint, causing
++				 * firmware to reopen it and spin through probe again.
++				 * The existing ownership lease must remain untouched.
++				 */
++				dev_set_drvdata(rdev, data);
++				dev_warn(rdev, "SDSP channel quarantined: heap ownership busy; no misc node\n");
++				return 0;
++			}
+ 			if (err)
+ 				goto err_put_data;
+ 		}

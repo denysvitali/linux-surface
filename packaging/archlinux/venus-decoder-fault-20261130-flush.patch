@@ -1,0 +1,110 @@
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+index f961f1c..7119393 100644
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -474,6 +474,9 @@ enum venus_inst_modes {
+  * @state:	current state of the instance
+  * @done:	a completion for sync HFI operation
+  * @error:	an error returned during last HFI sync operation
++ * @flush_done:	counts HFI flush replies, separate from @done
++ * @flush_pending: flush replies still to consume, protected by @lock
++ * @flush_error: firmware error from any flush in the current batch
+  * @session_error:	a flag rised by HFI interface in case of session error
+  * @ops:		HFI operations
+  * @session_type:	the type of the session (decoder or encoder)
+@@ -552,6 +555,9 @@ struct venus_inst {
+ 	unsigned int state;
+ 	struct completion done;
+ 	unsigned int error;
++	struct completion flush_done;
++	unsigned int flush_pending;
++	unsigned int flush_error;
+ 	bool session_error;
+ 	const struct hfi_inst_ops *ops;
+ 	u32 session_type;
+diff --git a/drivers/media/platform/qcom/venus/hfi.c b/drivers/media/platform/qcom/venus/hfi.c
+index 94c85bf..827ec26 100644
+--- a/drivers/media/platform/qcom/venus/hfi.c
++++ b/drivers/media/platform/qcom/venus/hfi.c
+@@ -187,6 +187,7 @@ int hfi_session_create(struct venus_inst *inst, const struct hfi_inst_ops *ops)
+ 
+ 	inst->state = INST_UNINIT;
+ 	init_completion(&inst->done);
++	init_completion(&inst->flush_done);
+ 	inst->ops = ops;
+ 
+ 	mutex_lock(&core->lock);
+@@ -256,6 +257,7 @@ int hfi_session_init(struct venus_inst *inst, u32 pixfmt)
+ 	if (ret)
+ 		return ret;
+ 
++	inst->flush_pending = 0;
+ 	inst->state = INST_INIT;
+ 
+ 	return 0;
+@@ -451,24 +453,43 @@ EXPORT_SYMBOL_GPL(hfi_session_unload_res);
+ int hfi_session_flush(struct venus_inst *inst, u32 type, bool block)
+ {
+ 	const struct hfi_ops *ops = inst->core->ops;
++	unsigned long timeout = TIMEOUT;
+ 	int ret;
+ 
++	lockdep_assert_held(&inst->lock);
++
+ 	if (test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+-	reinit_completion(&inst->done);
++	/*
++	 * A source change submits an asynchronous flush from the IRQ
++	 * thread. Its reply must never complete another session command.
++	 * Keep unconsumed replies across flushes, including after a timeout.
++	 */
++	if (!inst->flush_pending) {
++		reinit_completion(&inst->flush_done);
++		WRITE_ONCE(inst->flush_error, HFI_ERR_NONE);
++	}
+ 
+ 	ret = ops->session_flush(inst, type);
+ 	if (ret)
+ 		return ret;
+ 
+-	if (block) {
+-		ret = wait_session_msg(inst, HFI_CMD_SESSION_FLUSH);
+-		if (ret)
+-			return ret;
++	inst->flush_pending++;
++	if (!block)
++		return 0;
++
++	/* There is no request ID. Wait for all flushes within one deadline. */
++	while (inst->flush_pending) {
++		timeout = wait_for_completion_timeout(&inst->flush_done, timeout);
++		if (!timeout) {
++			venus_hfi_session_timeout(inst, HFI_CMD_SESSION_FLUSH);
++			return -ETIMEDOUT;
++		}
++		inst->flush_pending--;
+ 	}
+ 
+-	return 0;
++	return READ_ONCE(inst->flush_error) == HFI_ERR_NONE ? 0 : -EIO;
+ }
+ EXPORT_SYMBOL_GPL(hfi_session_flush);
+ 
+diff --git a/drivers/media/platform/qcom/venus/hfi_msgs.c b/drivers/media/platform/qcom/venus/hfi_msgs.c
+index 366ccd3..9339072 100644
+--- a/drivers/media/platform/qcom/venus/hfi_msgs.c
++++ b/drivers/media/platform/qcom/venus/hfi_msgs.c
+@@ -543,8 +543,9 @@ static void hfi_session_flush_done(struct venus_core *core,
+ {
+ 	struct hfi_msg_session_flush_done_pkt *pkt = packet;
+ 
+-	inst->error = pkt->error_type;
+-	complete(&inst->done);
++	if (pkt->error_type != HFI_ERR_NONE)
++		WRITE_ONCE(inst->flush_error, pkt->error_type);
++	complete(&inst->flush_done);
+ 	if (inst->ops->flush_done)
+ 		inst->ops->flush_done(inst);
+ }

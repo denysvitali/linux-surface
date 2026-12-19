@@ -1,0 +1,305 @@
+From: Denys Vitali <denys@denv.it>
+Date: Mon, 30 Nov 2026 14:30:00 +0100
+Subject: [PATCH 0001/3] media: venus: vdec: track capture buffers the firmware owns and log released ranges
+
+Two decoder firmware write faults (iova 0xbd500000, 0xbb8a7080) hit
+addresses outside every buffer the instance still held, right after the
+first decode following a capture reconfiguration. The sys-error dump
+cannot say what used to live there.
+
+Mark capture buffers as firmware-owned from FTB until the firmware
+returns them, warn when STREAMOFF hands firmware-owned capture buffers
+back to userspace, warn when the firmware returns a capture buffer the
+driver already released, warn when an internal buffer release fails, and
+keep a 16-entry ring of released internal/DPB/capture ranges (with the
+release result and age) that the sys-error dump prints, together with
+the queued capture buffers.
+
+Base: linux-surface-next spx/next 20c34494e31b8cb410a65007c5b412d5a9c34e7b.
+Not compiled or run (investigation task forbade kernel builds);
+checkpatch --strict clean.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+index 238922099d3e..9b3760cd13df 100644
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -347,6 +347,28 @@ struct venus_buffer {
+ 	u32 flags;
+ 	struct list_head ref_list;
+ 	bool requeue;
++	bool fw_owned;
++};
++
++#define VENUS_UNMAP_LOG_SIZE	16
++
++enum venus_unmap_kind {
++	VENUS_UNMAP_INTBUF,
++	VENUS_UNMAP_DPB,
++	VENUS_UNMAP_CAPTURE,
++};
++
++/*
++ * A device address range the driver released, kept so that the address of a
++ * later firmware access fault can be attributed to a stale buffer.
++ */
++struct venus_unmap_rec {
++	dma_addr_t da;
++	u32 size;
++	u32 kind;
++	u32 type;
++	int ret;
++	unsigned long when;
+ };
+ 
+ struct clock_data {
+@@ -461,6 +483,8 @@ enum venus_inst_modes {
+  * @stopping:		Decoder stream teardown is in progress
+  * @flags:	bitmask flags describing current instance mode
+  * @dpb_ids:	DPB buffer ID's
++ * @unmap_log:	recently released buffer address ranges
++ * @unmap_log_next:	next @unmap_log slot
+  */
+ struct venus_inst {
+ 	struct list_head list;
+@@ -534,6 +558,8 @@ struct venus_inst {
+ 	bool stopping;
+ 	enum venus_inst_modes flags;
+ 	struct ida dpb_ids;
++	struct venus_unmap_rec unmap_log[VENUS_UNMAP_LOG_SIZE];
++	unsigned int unmap_log_next;
+ };
+ 
+ #define IS_V1(core)	((core)->res->hfi_version == HFI_VERSION_1XX)
+diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
+index c1296ecbce44..7f44c432193f 100644
+--- a/drivers/media/platform/qcom/venus/helpers.c
++++ b/drivers/media/platform/qcom/venus/helpers.c
+@@ -116,6 +116,7 @@ void venus_helper_dump_buffers(struct venus_inst *inst)
+ 	struct device *dev = inst->core->dev;
+ 	struct venus_buffer *vbuf;
+ 	struct intbuf *buf;
++	unsigned int i;
+ 
+ 	if (!mutex_trylock(&inst->lock)) {
+ 		dev_err(dev, "sys error: inst %p (sid %#x) busy, buffers not dumped\n",
+@@ -139,11 +140,62 @@ void venus_helper_dump_buffers(struct venus_inst *inst)
+ 		dev_err(dev, "  registered idx %u da %pad size %#x\n",
+ 			vbuf->vb.vb2_buf.index, &vbuf->dma_addr, vbuf->size);
+ 
++	if (inst->m2m_ctx) {
++		struct v4l2_m2m_queue_ctx *qctx = &inst->m2m_ctx->cap_q_ctx;
++		struct v4l2_m2m_buffer *mb;
++		unsigned long flags;
++
++		spin_lock_irqsave(&qctx->rdy_spinlock, flags);
++		list_for_each_entry(mb, &qctx->rdy_queue, list) {
++			vbuf = to_venus_buffer(&mb->vb);
++			dev_err(dev, "  queued cap idx %u fw %d da %pad size %#x\n",
++				vbuf->vb.vb2_buf.index, READ_ONCE(vbuf->fw_owned),
++				&vbuf->dma_addr, vbuf->size);
++		}
++		spin_unlock_irqrestore(&qctx->rdy_spinlock, flags);
++	}
++
++	for (i = 0; i < VENUS_UNMAP_LOG_SIZE; i++) {
++		const struct venus_unmap_rec *rec;
++
++		rec = &inst->unmap_log[(inst->unmap_log_next + i) %
++				       VENUS_UNMAP_LOG_SIZE];
++		if (!rec->size)
++			continue;
++		dev_err(dev, "  released %s type %#x da %pad size %#x ret %d age %ums\n",
++			rec->kind == VENUS_UNMAP_INTBUF ? "internal" :
++			rec->kind == VENUS_UNMAP_DPB ? "dpb" : "capture",
++			rec->type, &rec->da, rec->size, rec->ret,
++			jiffies_to_msecs(jiffies - rec->when));
++	}
++
+ 	mutex_unlock(&inst->lock);
+ }
+ 
++/*
++ * Remember a device address range the driver is about to release.  @ret is
++ * the firmware's answer to the release request, or 1 for a capture buffer the
++ * firmware had not returned.  Called with inst->lock held.
++ */
++void venus_helper_log_unmap(struct venus_inst *inst, u32 kind, u32 type,
++			    dma_addr_t da, u32 size, int ret)
++{
++	struct venus_unmap_rec *rec;
++
++	rec = &inst->unmap_log[inst->unmap_log_next++ % VENUS_UNMAP_LOG_SIZE];
++	rec->da = da;
++	rec->size = size;
++	rec->kind = kind;
++	rec->type = type;
++	rec->ret = ret;
++	rec->when = jiffies;
++}
++EXPORT_SYMBOL_GPL(venus_helper_log_unmap);
++
+ static void free_dpb_buf(struct venus_inst *inst, struct intbuf *buf)
+ {
++	venus_helper_log_unmap(inst, VENUS_UNMAP_DPB, buf->dpb_out_tag,
++			       buf->da, buf->size, buf->owned_by);
+ 	ida_free(&inst->dpb_ids, buf->dpb_out_tag);
+ 
+ 	list_del_init(&buf->list);
+@@ -358,6 +410,17 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
+ 	return ret;
+ }
+ 
++static void venus_log_intbuf_release(struct venus_inst *inst,
++				     struct intbuf *buf, int ret)
++{
++	venus_helper_log_unmap(inst, VENUS_UNMAP_INTBUF, buf->type, buf->da,
++			       buf->size, ret);
++	if (ret)
++		dev_warn_ratelimited(inst->core->dev,
++				     "release of internal buffer type %#x da %pad failed: %d\n",
++				     buf->type, &buf->da, ret);
++}
++
+ static int intbufs_unset_buffers(struct venus_inst *inst)
+ {
+ 	struct hfi_buffer_desc bd = {0};
+@@ -372,6 +435,7 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
+ 		bd.response_required = true;
+ 
+ 		ret = hfi_session_unset_buffers(inst, &bd);
++		venus_log_intbuf_release(inst, buf, ret);
+ 
+ 		list_del_init(&buf->list);
+ 		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+@@ -463,6 +527,7 @@ int venus_helper_intbufs_realloc(struct venus_inst *inst)
+ 		bd.response_required = true;
+ 
+ 		ret = hfi_session_unset_buffers(inst, &bd);
++		venus_log_intbuf_release(inst, buf, ret);
+ 
+ 		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+ 			       buf->attrs);
+@@ -608,6 +673,7 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 	struct vb2_buffer *vb = &vbuf->vb2_buf;
+ 	unsigned int type = vb->type;
+ 	struct hfi_frame_data fdata;
++	int ret;
+ 
+ 	memset(&fdata, 0, sizeof(fdata));
+ 	fdata.alloc_len = buf->size;
+@@ -650,7 +716,12 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 		fdata.offset = 0;
+ 	}
+ 
+-	return hfi_session_process_buf(inst, &fdata);
++	ret = hfi_session_process_buf(inst, &fdata);
++	if (!ret && type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++	    inst->session_type == VIDC_SESSION_TYPE_DEC)
++		WRITE_ONCE(buf->fw_owned, true);
++
++	return ret;
+ }
+ 
+ static bool is_dynamic_bufmode(struct venus_inst *inst)
+diff --git a/drivers/media/platform/qcom/venus/helpers.h b/drivers/media/platform/qcom/venus/helpers.h
+index 08972d4decc5..dfcd9c07c695 100644
+--- a/drivers/media/platform/qcom/venus/helpers.h
++++ b/drivers/media/platform/qcom/venus/helpers.h
+@@ -15,6 +15,8 @@ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt);
+ struct vb2_v4l2_buffer *venus_helper_find_buf(struct venus_inst *inst,
+ 					      unsigned int type, u32 idx);
+ void venus_helper_dump_buffers(struct venus_inst *inst);
++void venus_helper_log_unmap(struct venus_inst *inst, u32 kind, u32 type,
++			    dma_addr_t da, u32 size, int ret);
+ void venus_helper_change_dpb_owner(struct venus_inst *inst,
+ 				   struct vb2_v4l2_buffer *vbuf, unsigned int type,
+ 				   unsigned int buf_type, u32 idx);
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index a5ce6e203b6f..c31c72e2c2a8 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -1228,10 +1228,37 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	return ret;
+ }
+ 
++/*
++ * Warn when capture buffers are about to be returned to userspace while the
++ * firmware has not handed them back: userspace may free (unmap) them while
++ * the firmware can still write a decoded picture into them.
++ */
++static void vdec_check_fw_owned_cap(struct venus_inst *inst, const char *where,
++				    int ret)
++{
++	struct v4l2_m2m_queue_ctx *qctx = &inst->m2m_ctx->cap_q_ctx;
++	struct v4l2_m2m_buffer *mb;
++	unsigned int n = 0;
++	unsigned long flags;
++
++	spin_lock_irqsave(&qctx->rdy_spinlock, flags);
++	list_for_each_entry(mb, &qctx->rdy_queue, list)
++		if (READ_ONCE(to_venus_buffer(&mb->vb)->fw_owned))
++			n++;
++	spin_unlock_irqrestore(&qctx->rdy_spinlock, flags);
++
++	if (n)
++		dev_warn_ratelimited(inst->core->dev_dec,
++				     "dec: %s in state %u returns %u capture buffers the firmware still owns (ret %d)\n",
++				     where, inst->codec_state, n, ret);
++}
++
+ static void vdec_cancel_dst_buffers(struct venus_inst *inst)
+ {
+ 	struct vb2_v4l2_buffer *buf;
+ 
++	vdec_check_fw_owned_cap(inst, "cancel", 0);
++
+ 	while ((buf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx)))
+ 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+ }
+@@ -1301,6 +1328,9 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 	else
+ 		ret = vdec_stop_output(inst);
+ 
++	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		vdec_check_fw_owned_cap(inst, "stop capture", ret);
++
+ 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
+ 
+ 	if (ret)
+@@ -1376,9 +1406,14 @@ static void vdec_buf_cleanup(struct vb2_buffer *vb)
+ 	struct venus_buffer *buf = to_venus_buffer(vbuf);
+ 
+ 	mutex_lock(&inst->lock);
+-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
++		venus_helper_log_unmap(inst, VENUS_UNMAP_CAPTURE, vb->index,
++				       buf->dma_addr, buf->size,
++				       READ_ONCE(buf->fw_owned));
++		WRITE_ONCE(buf->fw_owned, false);
+ 		if (!list_empty(&inst->registeredbufs))
+ 			list_del_init(&buf->reg_list);
++	}
+ 	mutex_unlock(&inst->lock);
+ 
+ 	inst->buf_count--;
+@@ -1441,10 +1476,18 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
+ 
+ 	vbuf = venus_helper_find_buf(inst, type, tag);
+ 	if (!vbuf) {
++		if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++		    buf_type == inst->opb_buftype)
++			dev_warn_ratelimited(inst->core->dev_dec,
++					     "dec: firmware returned capture tag %u (flags %#x) after the driver released it\n",
++					     tag, hfi_flags);
+ 		venus_helper_change_dpb_owner(inst, vbuf, type, buf_type, tag);
+ 		return;
+ 	}
+ 
++	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		WRITE_ONCE(to_venus_buffer(vbuf)->fw_owned, false);
++
+ 	vbuf->flags = flags;
+ 	vbuf->field = V4L2_FIELD_NONE;
+ 	vb = &vbuf->vb2_buf;

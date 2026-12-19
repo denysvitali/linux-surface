@@ -1,0 +1,31 @@
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index a0d2032..b60bf83 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -1666,6 +1666,26 @@ static void __vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
+ 				inst->drain_active = false;
+ 				inst->codec_state = VENUS_DEC_STATE_STOPPED;
+ 			}
++
++			/*
++			 * SC8180X VP9 firmware marks the empty EOS buffer
++			 * DROP_FRAME | SYNCFRAME. It has no picture or
++			 * timestamp metadata and completes a normal drain.
++			 */
++			if (!bytesused && buf_type == inst->opb_buftype &&
++			    inst->hfi_codec == HFI_VIDEO_CODEC_VP9 &&
++			    hfi_flags == (HFI_BUFFERFLAG_EOS |
++					  HFI_BUFFERFLAG_SYNCFRAME |
++					  HFI_BUFFERFLAG_DROP_FRAME) &&
++			    !(flags & V4L2_BUF_FLAG_ERROR) &&
++			    !READ_ONCE(inst->error) && !READ_ONCE(inst->session_error) &&
++			    !test_bit(0, &inst->core->sys_error)) {
++				vbuf->flags = V4L2_BUF_FLAG_LAST;
++				vb->planes[0].data_offset = 0;
++				vb->timestamp = 0;
++				v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
++				return;
++			}
+ 		} else {
+ 			if (!bytesused)
+ 				state = VB2_BUF_STATE_ERROR;

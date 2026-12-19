@@ -1,0 +1,192 @@
+From: Denys Vitali <denys@denv.it>
+Date: Mon, 30 Nov 2026 14:30:00 +0100
+Subject: [PATCH 0002/3] media: venus: keep internal buffers the firmware did not release
+
+intbufs_unset_buffers() and venus_helper_intbufs_realloc() free and
+unmap scratch/persist buffers even when HFI RELEASE_BUFFERS failed or
+timed out (realloc ignores the result entirely), so the firmware can keep
+writing to a range that is no longer mapped. Park such buffers and free
+them only after the session was ended or aborted (session release, venc
+release/stop, close).
+
+Base: linux-surface-next spx/next 20c34494e31b8cb410a65007c5b412d5a9c34e7b.
+Not compiled or run (investigation task forbade kernel builds);
+checkpatch --strict clean.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index 563e617aac6d..fc6d2ce69ad7 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -647,6 +647,7 @@ void venus_close_common(struct venus_inst *inst, struct file *filp)
+ 	v4l2_m2m_ctx_release(inst->m2m_ctx);
+ 	v4l2_m2m_release(inst->m2m_dev);
+ 	hfi_session_destroy(inst);
++	venus_helper_free_parked_intbufs(inst);
+ 	v4l2_fh_del(&inst->fh, filp);
+ 	v4l2_fh_exit(&inst->fh);
+ 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+index 9b3760cd13df..af42789e4019 100644
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -422,6 +422,7 @@ enum venus_inst_modes {
+  * @clk_data:	clock data per core ID
+  * @dpbbufs:	a list of decoded picture buffers
+  * @internalbufs:	a list of internal bufferes
++ * @parked_intbufs:	internal buffers the firmware did not confirm releasing
+  * @registeredbufs:	a list of registered capture bufferes
+  * @delayed_process:	a list of delayed buffers
+  * @delayed_process_work:	a work_struct for process delayed buffers
+@@ -494,6 +495,7 @@ struct venus_inst {
+ 	struct clock_data clk_data;
+ 	struct list_head dpbbufs;
+ 	struct list_head internalbufs;
++	struct list_head parked_intbufs;
+ 	struct list_head registeredbufs;
+ 	struct list_head delayed_process;
+ 	struct work_struct delayed_process_work;
+diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
+index 7f44c432193f..acd8d53148d2 100644
+--- a/drivers/media/platform/qcom/venus/helpers.c
++++ b/drivers/media/platform/qcom/venus/helpers.c
+@@ -410,6 +410,29 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
+ 	return ret;
+ }
+ 
++static void intbuf_free(struct venus_inst *inst, struct intbuf *buf)
++{
++	dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
++		       buf->attrs);
++	kfree(buf);
++}
++
++/*
++ * Free internal buffers whose release the firmware did not confirm.  Only
++ * call this once the firmware session that may still reference them has been
++ * ended or aborted.
++ */
++void venus_helper_free_parked_intbufs(struct venus_inst *inst)
++{
++	struct intbuf *buf, *n;
++
++	list_for_each_entry_safe(buf, n, &inst->parked_intbufs, list) {
++		list_del_init(&buf->list);
++		intbuf_free(inst, buf);
++	}
++}
++EXPORT_SYMBOL_GPL(venus_helper_free_parked_intbufs);
++
+ static void venus_log_intbuf_release(struct venus_inst *inst,
+ 				     struct intbuf *buf, int ret)
+ {
+@@ -425,7 +448,7 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
+ {
+ 	struct hfi_buffer_desc bd = {0};
+ 	struct intbuf *buf, *n;
+-	int ret = 0;
++	int ret, err = 0;
+ 
+ 	list_for_each_entry_safe(buf, n, &inst->internalbufs, list) {
+ 		bd.buffer_size = buf->size;
+@@ -436,14 +459,17 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
+ 
+ 		ret = hfi_session_unset_buffers(inst, &bd);
+ 		venus_log_intbuf_release(inst, buf, ret);
++		if (ret) {
++			err = err ?: ret;
++			list_move_tail(&buf->list, &inst->parked_intbufs);
++			continue;
++		}
+ 
+ 		list_del_init(&buf->list);
+-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+-			       buf->attrs);
+-		kfree(buf);
++		intbuf_free(inst, buf);
+ 	}
+ 
+-	return ret;
++	return err;
+ }
+ 
+ static const unsigned int intbuf_types_1xx[] = {
+@@ -528,12 +554,13 @@ int venus_helper_intbufs_realloc(struct venus_inst *inst)
+ 
+ 		ret = hfi_session_unset_buffers(inst, &bd);
+ 		venus_log_intbuf_release(inst, buf, ret);
+-
+-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+-			       buf->attrs);
++		if (ret) {
++			list_move_tail(&buf->list, &inst->parked_intbufs);
++			continue;
++		}
+ 
+ 		list_del_init(&buf->list);
+-		kfree(buf);
++		intbuf_free(inst, buf);
+ 	}
+ 
+ 	ret = intbufs_set_buffer(inst, HFI_BUFFER_INTERNAL_SCRATCH(ver));
+@@ -1773,6 +1800,7 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
+ 		if (ret)
+ 			hfi_session_abort(inst);
+ 
++		venus_helper_free_parked_intbufs(inst);
+ 		venus_helper_free_dpb_bufs(inst);
+ 
+ 		venus_pm_load_scale(inst);
+diff --git a/drivers/media/platform/qcom/venus/helpers.h b/drivers/media/platform/qcom/venus/helpers.h
+index dfcd9c07c695..cdc72f001ca5 100644
+--- a/drivers/media/platform/qcom/venus/helpers.h
++++ b/drivers/media/platform/qcom/venus/helpers.h
+@@ -15,6 +15,7 @@ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt);
+ struct vb2_v4l2_buffer *venus_helper_find_buf(struct venus_inst *inst,
+ 					      unsigned int type, u32 idx);
+ void venus_helper_dump_buffers(struct venus_inst *inst);
++void venus_helper_free_parked_intbufs(struct venus_inst *inst);
+ void venus_helper_log_unmap(struct venus_inst *inst, u32 kind, u32 type,
+ 			    dma_addr_t da, u32 size, int ret);
+ void venus_helper_change_dpb_owner(struct venus_inst *inst,
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index c31c72e2c2a8..439bdcccd020 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -1381,6 +1381,7 @@ static void vdec_session_release(struct venus_inst *inst)
+ 	/* The failed session is gone; a later one on this handle starts clean. */
+ 	WRITE_ONCE(inst->session_error, false);
+ 
++	venus_helper_free_parked_intbufs(inst);
+ 	venus_helper_free_dpb_bufs(inst);
+ 	venus_pm_load_scale(inst);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
+@@ -1795,6 +1796,7 @@ static int vdec_open(struct file *file)
+ 	INIT_LIST_HEAD(&inst->dpbbufs);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
+ 	INIT_LIST_HEAD(&inst->internalbufs);
++	INIT_LIST_HEAD(&inst->parked_intbufs);
+ 	INIT_LIST_HEAD(&inst->list);
+ 	mutex_init(&inst->lock);
+ 	mutex_init(&inst->ctx_q_lock);
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+index 79acf7c1ec9a..dac9fd583689 100644
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -1191,6 +1191,7 @@ static void venc_release_session(struct venus_inst *inst)
+ 	if (ret || inst->session_error)
+ 		hfi_session_abort(inst);
+ 
++	venus_helper_free_parked_intbufs(inst);
+ 	mutex_unlock(&inst->lock);
+ 
+ 	venus_pm_load_scale(inst);
+@@ -1472,6 +1473,7 @@ static int venc_open(struct file *file)
+ 	INIT_LIST_HEAD(&inst->dpbbufs);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
+ 	INIT_LIST_HEAD(&inst->internalbufs);
++	INIT_LIST_HEAD(&inst->parked_intbufs);
+ 	INIT_LIST_HEAD(&inst->list);
+ 	mutex_init(&inst->lock);
+ 	mutex_init(&inst->ctx_q_lock);

@@ -1,0 +1,64 @@
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+index 208048a..dad174a 100644
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -394,6 +394,16 @@ static void spx_arm_watchdog(struct q6asm_dai_rtd *prtd)
+ 			       (prtd->write_fallback ? 1 : 2)));
+ }
+ 
++/* Keep the cursor in the ring. At 48 kHz stereo a u32 byte count wraps
++ * after 6.2 hours and loses phase for non-power-of-two buffer sizes.
++ */
++static void spx_advance_period(struct q6asm_dai_rtd *prtd)
++{
++	unsigned int pos = prtd->pcm_irq_pos + prtd->pcm_count;
++
++	WRITE_ONCE(prtd->pcm_irq_pos, pos >= prtd->pcm_size ? 0 : pos);
++}
++
+ static void q6asm_write_watchdog(struct work_struct *work)
+ {
+ 	struct q6asm_dai_rtd *prtd =
+@@ -406,7 +416,7 @@ static void q6asm_write_watchdog(struct work_struct *work)
+ 	if (prtd->state == Q6ASM_STREAM_RUNNING && prtd->substream &&
+ 	    !prtd->spx_pm_error) {
+ 		prtd->write_fallback = true;
+-		prtd->pcm_irq_pos += prtd->pcm_count;
++		spx_advance_period(prtd);
+ 		prtd->n_fallback++;
+ 		elapsed = true;
+ 	}
+@@ -508,7 +518,7 @@ static void spx_event_handler(uint32_t opcode, uint32_t token,
+ 		if (prtd->write_fallback)
+ 			break;
+ 		if (prtd->state == Q6ASM_STREAM_PAUSED) {
+-			prtd->pcm_irq_pos += prtd->pcm_count;
++			spx_advance_period(prtd);
+ 			prtd->spx_deferred_elapsed = true;
+ 			break;
+ 		}
+@@ -519,13 +529,13 @@ static void spx_event_handler(uint32_t opcode, uint32_t token,
+ 			prtd->write_fallback = true;
+ 			break;
+ 		}
+-		prtd->pcm_irq_pos += prtd->pcm_count;
++		spx_advance_period(prtd);
+ 		elapsed = true;
+ 		requeue_write = true;
+ 		break;
+ 	case ASM_CLIENT_EVENT_DATA_READ_DONE:
+ 		prtd->n_write_done++;
+-		prtd->pcm_irq_pos += prtd->pcm_count;
++		spx_advance_period(prtd);
+ 		/* Record the replacement before dropping our lock for ALSA. */
+ 		if (prtd->spx_deferred_reads < prtd->periods)
+ 			prtd->spx_deferred_reads++;
+@@ -1131,7 +1141,7 @@ static snd_pcm_uframes_t q6asm_dai_pointer(struct snd_soc_component *component,
+ 	if (prtd->spx_legacy) {
+ 		if (READ_ONCE(prtd->spx_pm_error))
+ 			return SNDRV_PCM_POS_XRUN;
+-		return bytes_to_frames(runtime, READ_ONCE(prtd->pcm_irq_pos) % prtd->pcm_size);
++		return bytes_to_frames(runtime, READ_ONCE(prtd->pcm_irq_pos));
+ 	}
+ 
+ 	ptr = q6asm_get_hw_pointer(prtd->audio_client, substream->stream) * runtime->period_size;

@@ -1,0 +1,93 @@
+diff --git a/drivers/media/i2c/ov13858-focus.h b/drivers/media/i2c/ov13858-focus.h
+index 8a3adde8e8be..4d8e644f4339 100644
+--- a/drivers/media/i2c/ov13858-focus.h
++++ b/drivers/media/i2c/ov13858-focus.h
+@@ -3,6 +3,33 @@
+ #ifndef OV13858_FOCUS_H
+ #define OV13858_FOCUS_H
+ 
++#include <linux/iopoll.h>
++
++/*
++ * The DW9800W runs its own ringing-compensated (SAC) transition to every new
++ * DAC code, and ignores a code written while a transition is still running.
++ * Write the target once, wait for the controller to accept it, then wait for
++ * the transition to finish before returning, so that a following write is
++ * never dropped and callers see a settled lens.
++ *
++ * spx_focus_max_step bounds the codes per write; 0 writes the target directly.
++ * spx_focus_settle_us is the wait after each accepted write.  The former
++ * behaviour is spx_focus_max_step=16 spx_focus_settle_us=10000.
++ */
++static unsigned int spx_focus_max_step;
++module_param(spx_focus_max_step, uint, 0644);
++MODULE_PARM_DESC(spx_focus_max_step,
++		 "Maximum focus codes per actuator write, 0 for direct (default 0)");
++
++static unsigned int spx_focus_settle_us = 16000;
++module_param(spx_focus_settle_us, uint, 0644);
++MODULE_PARM_DESC(spx_focus_settle_us,
++		 "Actuator settle time after each write in us (default 16000)");
++
++#define OV13858_FOCUS_POLL_US		1000
++#define OV13858_FOCUS_ACCEPT_US		200000
++#define OV13858_FOCUS_SETTLE_MAX_US	200000
++
+ struct ov13858_focus {
+ 	struct i2c_client *client;
+ 	u8 saved[5];
+@@ -49,7 +76,11 @@ static int ov13858_focus_write(struct ov13858_focus *focus, u8 reg, u8 value)
+ 
+ static int ov13858_focus_move(struct ov13858_focus *focus, int target)
+ {
+-	int pos, next, ret, i;
++	unsigned int max_step = READ_ONCE(spx_focus_max_step);
++	unsigned int settle_us = min_t(unsigned int,
++				       READ_ONCE(spx_focus_settle_us),
++				       OV13858_FOCUS_SETTLE_MAX_US);
++	int pos, next, ret, err;
+ 
+ 	ret = ov13858_focus_position(focus, &pos);
+ 	if (ret)
+@@ -57,25 +88,29 @@ static int ov13858_focus_move(struct ov13858_focus *focus, int target)
+ 	while (pos != target) {
+ 		u8 buf[3];
+ 
+-		next = pos + clamp(target - pos, -16, 16);
++		next = max_step ? pos + clamp(target - pos, -(int)max_step,
++					      (int)max_step) : target;
+ 		buf[0] = 3;
+ 		buf[1] = next >> 8;
+ 		buf[2] = next & 0xff;
+ 		ret = i2c_master_send(focus->client, buf, sizeof(buf));
+ 		if (ret != sizeof(buf))
+ 			return ret < 0 ? ret : -EIO;
+-		/* Allow SAC to finish before sending the next bounded step. */
+-		for (i = 0; i < 20; i++) {
+-			usleep_range(10000, 11000);
+-			ret = ov13858_focus_position(focus, &pos);
+-			focus->last_position = ret ? -1 : pos;
+-			if (ret)
+-				return ret;
+-			if (pos == next)
+-				break;
+-		}
+-		if (pos != next)
++
++		ret = read_poll_timeout(ov13858_focus_position, err,
++					err || pos == next,
++					OV13858_FOCUS_POLL_US,
++					OV13858_FOCUS_ACCEPT_US, true,
++					focus, &pos);
++		focus->last_position = err ? -1 : pos;
++		if (err)
++			return err;
++		if (ret)
+ 			return -EIO;
++
++		/* Let the SAC transition finish before the next write. */
++		if (settle_us)
++			fsleep(settle_us);
+ 	}
+ 	return 0;
+ }

@@ -1,0 +1,51 @@
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index c7e1dabc50b8..88ec64232dd2 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -53,6 +53,7 @@ struct msm_dp_display_private {
+ 	bool core_initialized;
+ 	bool phy_initialized;
+ 	bool audio_supported;
++	bool stream_pm_held;
+ 
+ 	/* Serialize HPD link maintenance against atomic stream transitions. */
+ 	struct mutex event_mutex;
+@@ -636,6 +637,7 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
+ 		DRM_ERROR("failed to pm_runtime_resume\n");
+ 		return rc;
+ 	}
++	dp->stream_pm_held = true;
+ 
+ 	if (dp->link->sink_count == 0)
+ 		return -ENOTCONN;
+@@ -1450,6 +1452,8 @@ void msm_dp_display_atomic_enable(struct msm_dp *msm_dp_display,
+ 	rc = msm_dp_display_enable(dp, dp->panel);
+ 	if (rc) {
+ 		DRM_ERROR("DP display enable failed, rc=%d\n", rc);
++		/* The link is trained but no stream will tear it down. */
++		msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
+ 		return;
+ 	}
+ 
+@@ -1470,13 +1474,20 @@ void msm_dp_display_atomic_disable(struct msm_dp *dp)
+ 
+ 	guard(mutex)(&msm_dp_display->event_mutex);
+ 
+-	msm_dp_ctrl_push_idle(msm_dp_display->ctrl);
++	/* A failed enable can leave the main link clocks off. */
++	if (dp->power_on)
++		msm_dp_ctrl_push_idle(msm_dp_display->ctrl);
+ }
+ 
+ static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
+ {
+ 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+ 
++	/* Atomic post-disable runs even if runtime resume failed. */
++	if (!dp->stream_pm_held)
++		return;
++
++	dp->stream_pm_held = false;
+ 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
+ 
+ 	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", msm_dp_display->connector_type);

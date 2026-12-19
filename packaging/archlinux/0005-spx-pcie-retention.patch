@@ -1,0 +1,49 @@
+Subject: [PATCH] clk: qcom: gcc-sc8180x: let PCIe domains enter retention
+
+The old SPX workaround kept all four domains on to avoid losing PCIe
+configuration across suspend. Upstream ccb92c78b42e now uses RET_ON.
+Keeping ALWAYS_ON as well prevents genpd from releasing the parent CX
+vote, including for the three hosts with no consumers.
+
+Restore the upstream flags. On RET_ON domains gdsc_disable() leaves the
+hardware powered, so retention can follow the parent supply.
+
+diff --git a/drivers/clk/qcom/gcc-sc8180x.c b/drivers/clk/qcom/gcc-sc8180x.c
+--- a/drivers/clk/qcom/gcc-sc8180x.c
++++ b/drivers/clk/qcom/gcc-sc8180x.c
+@@ -4200,7 +4200,7 @@
+ 		.name = "pcie_0_gdsc",
+ 	},
+ 	.pwrsts = PWRSTS_RET_ON,
+-	.flags = POLL_CFG_GDSCR | ALWAYS_ON,
++	.flags = POLL_CFG_GDSCR,
+ };
+ 
+ static struct gdsc ufs_card_gdsc = {
+@@ -4227,7 +4227,7 @@
+ 		.name = "pcie_1_gdsc",
+ 	},
+ 	.pwrsts = PWRSTS_RET_ON,
+-	.flags = POLL_CFG_GDSCR | ALWAYS_ON,
++	.flags = POLL_CFG_GDSCR,
+ };
+ 
+ static struct gdsc pcie_2_gdsc = {
+@@ -4236,7 +4236,7 @@
+ 		.name = "pcie_2_gdsc",
+ 	},
+ 	.pwrsts = PWRSTS_RET_ON,
+-	.flags = POLL_CFG_GDSCR | ALWAYS_ON,
++	.flags = POLL_CFG_GDSCR,
+ };
+ 
+ static struct gdsc ufs_card_2_gdsc = {
+@@ -4254,7 +4254,7 @@
+ 		.name = "pcie_3_gdsc",
+ 	},
+ 	.pwrsts = PWRSTS_RET_ON,
+-	.flags = POLL_CFG_GDSCR | ALWAYS_ON,
++	.flags = POLL_CFG_GDSCR,
+ };
+ 
+ static struct gdsc usb30_mp_gdsc = {

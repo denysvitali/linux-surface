@@ -1,0 +1,394 @@
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+index dad174a..daaa8ec 100644
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -52,8 +52,8 @@ enum stream_state {
+ 	Q6ASM_STREAM_PAUSED,
+ };
+ 
+-/* The retained SPX capture client keeps both its format and mapped ring. */
+-struct spx_capture_contract {
++/* The retained SPX PCM client keeps both its format and mapped ring. */
++struct spx_pcm_contract {
+ 	bool valid;
+ 	snd_pcm_format_t format;
+ 	unsigned int rate;
+@@ -119,7 +119,7 @@ struct q6asm_dai_rtd {
+ 	bool spx_deferred_elapsed;
+ 	int spx_pm_error;
+ 	bool client_reused;	/* SPX: audio_client was parked across a close */
+-	struct spx_capture_contract capture_contract;
++	struct spx_pcm_contract pcm_contract;
+ };
+ 
+ struct q6asm_dai_data {
+@@ -137,7 +137,7 @@ struct q6asm_dai_data {
+ 	 * killing the boot's playback too, so capture is parked as well.
+ 	 */
+ 	struct audio_client *parked[2][16];
+-	struct spx_capture_contract parked_capture_contract[16];
++	struct spx_pcm_contract parked_pcm_contract[2][16];
+ };
+ 
+ static int spx_period_adjust_ms;
+@@ -196,8 +196,8 @@ static bool spx_retained_capture(struct q6asm_dai_rtd *prtd,
+ 	       substream->stream == SNDRV_PCM_STREAM_CAPTURE;
+ }
+ 
+-static bool spx_capture_contract_matches(const struct spx_capture_contract *a,
+-					 const struct spx_capture_contract *b)
++static bool spx_pcm_contract_matches(const struct spx_pcm_contract *a,
++				     const struct spx_pcm_contract *b)
+ {
+ 	return a->valid && a->format == b->format && a->rate == b->rate &&
+ 	       a->channels == b->channels && a->period_bytes == b->period_bytes &&
+@@ -206,14 +206,15 @@ static bool spx_capture_contract_matches(const struct spx_capture_contract *a,
+ 	       a->mapped_phys == b->mapped_phys;
+ }
+ 
+-static int spx_capture_contract_guard(struct device *dev,
+-				      const struct spx_capture_contract *cached,
+-				      const struct spx_capture_contract *requested)
++static int spx_pcm_contract_guard(struct device *dev, int stream,
++				  const struct spx_pcm_contract *cached,
++				  const struct spx_pcm_contract *requested)
+ {
+-	if (spx_capture_contract_matches(cached, requested))
++	if (spx_pcm_contract_matches(cached, requested))
+ 		return 0;
+ 
+-	dev_err(dev, "SPX: capture contract mismatch: retained format/rate/channels/ring/DMA must remain unchanged\n");
++	dev_err(dev, "SPX: %s contract mismatch: retained format/rate/channels/ring/DMA must remain unchanged\n",
++		stream == SNDRV_PCM_STREAM_CAPTURE ? "capture" : "playback");
+ 	return -EINVAL;
+ }
+ 
+@@ -640,13 +641,13 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 		return -EBUSY;
+ 	}
+ 
+-	if (spx_retained_capture(prtd, substream)) {
++	if (spx_keep_asm && prtd->spx_legacy) {
+ 		struct snd_dma_buffer *buf = runtime->dma_buffer_p;
+-		struct spx_capture_contract requested;
++		struct spx_pcm_contract requested;
+ 
+ 		if (!buf)
+ 			return -ENOMEM;
+-		requested = (struct spx_capture_contract) {
++		requested = (struct spx_pcm_contract) {
+ 			.format = runtime->format,
+ 			.rate = runtime->rate,
+ 			.channels = runtime->channels,
+@@ -657,9 +658,9 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 			.dma_bytes = buf->bytes,
+ 			.mapped_phys = spx_map_addr(pdata, buf->addr),
+ 		};
+-		if (prtd->client_reused || prtd->capture_contract.valid) {
+-			ret = spx_capture_contract_guard(dev,
+-							 &prtd->capture_contract, &requested);
++		if (prtd->client_reused || prtd->pcm_contract.valid) {
++			ret = spx_pcm_contract_guard(dev, substream->stream,
++						     &prtd->pcm_contract, &requested);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -677,7 +678,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 			alsa_state = snd_pcm_get_state(substream);
+ 			spin_lock_irqsave(&prtd->lock, flags);
+ 			initial = prtd->spx_capture_prepared &&
+-				prtd->capture_contract.valid &&
++				prtd->pcm_contract.valid &&
+ 				alsa_state == SNDRV_PCM_STATE_PREPARED &&
+ 				prtd->state == Q6ASM_STREAM_RUNNING &&
+ 				!prtd->spx_run_issued && !prtd->spx_started &&
+@@ -693,8 +694,13 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 			dev_err(dev, "SPX: repeated retained capture prepare is unsupported\n");
+ 			return -EBUSY;
+ 		}
+-		if (!prtd->client_reused)
+-			prtd->capture_contract = requested;
++		if (!prtd->client_reused) {
++			prtd->pcm_contract = requested;
++		} else if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++			ret = q6asm_rewind_playback(prtd->audio_client);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
+@@ -784,6 +790,10 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 	}
+ 
+ 	if (prtd->client_reused) {
++		/* Keep late events detached until the new runtime and route
++		 * are ready, before submitting any new reads or writes.
++		 */
++		q6asm_audio_client_rebind(prtd->audio_client, event_handler, prtd);
+ 		/* The parked session keeps its prior media format. */
+ 		ret = 0;
+ 		/* A reused capture session still needs its read buffers queued. */
+@@ -815,11 +825,13 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 			unsigned long flags;
+ 
+ 			spin_lock_irqsave(&prtd->lock, flags);
+-			prtd->capture_contract.valid = true;
++			prtd->pcm_contract.valid = true;
+ 			prtd->spx_capture_prepared = true;
+ 			prtd->state = Q6ASM_STREAM_RUNNING;
+ 			spin_unlock_irqrestore(&prtd->lock, flags);
+ 		} else {
++			if (spx_keep_asm && prtd->spx_legacy)
++				prtd->pcm_contract.valid = true;
+ 			prtd->state = Q6ASM_STREAM_RUNNING;
+ 		}
+ 	}
+@@ -827,8 +839,8 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 	return ret;
+ 
+ routing_err:
+-	/* A reused capture still owns its DSP mapping; preserve it on failure. */
+-	if (prtd->client_reused && spx_retained_capture(prtd, substream))
++	/* A reused PCM still owns its DSP mapping; preserve it on failure. */
++	if (prtd->client_reused)
+ 		return ret;
+ 	q6asm_cmd(prtd->audio_client, prtd->stream_id,  CMD_CLOSE);
+ open_err:
+@@ -985,14 +997,8 @@ static int q6asm_dai_open(struct snd_soc_component *component,
+ 		prtd->audio_client = pdata->parked[substream->stream][stream_id];
+ 		pdata->parked[substream->stream][stream_id] = NULL;
+ 		prtd->client_reused = true;
+-		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+-			prtd->capture_contract =
+-				pdata->parked_capture_contract[stream_id];
+-			memset(&pdata->parked_capture_contract[stream_id], 0,
+-			       sizeof(pdata->parked_capture_contract[stream_id]));
+-		}
+-		q6asm_audio_client_rebind(prtd->audio_client,
+-					  (q6asm_cb)event_handler, prtd);
++		prtd->pcm_contract =
++			pdata->parked_pcm_contract[substream->stream][stream_id];
+ 		dev_info(dev, "SPX: reusing parked ASM %s session for DAI %d\n",
+ 			 substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
+ 			 "playback" : "capture", stream_id);
+@@ -1096,15 +1102,14 @@ static int q6asm_dai_close(struct snd_soc_component *component,
+ 	 */
+ 	if (spx_keep_asm &&
+ 	    of_machine_is_compatible("microsoft,surface-pro-x") &&
+-	    (prtd->state || (prtd->client_reused &&
+-			    substream->stream == SNDRV_PCM_STREAM_CAPTURE)) &&
++	    (prtd->state || prtd->client_reused) &&
+ 	    prtd->audio_client &&
+ 	    fe_dai < ARRAY_SIZE(pdata->parked[0])) {
+ 		q6asm_audio_client_rebind(prtd->audio_client, NULL, NULL);
+ 		pdata->parked[substream->stream][fe_dai] = prtd->audio_client;
+ 		asm_parked = true;
+-		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+-			pdata->parked_capture_contract[fe_dai] = prtd->capture_contract;
++		pdata->parked_pcm_contract[substream->stream][fe_dai] =
++			prtd->pcm_contract;
+ 		prtd->audio_client = NULL;
+ 		dev_info(component->dev,
+ 			 "SPX: parking ASM %s session for DAI %d across close\n",
+@@ -1160,13 +1165,13 @@ static int q6asm_dai_hw_params(struct snd_soc_component *component,
+ 	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
+ 	struct snd_dma_buffer *buf = runtime->dma_buffer_p;
+ 
+-	if (spx_retained_capture(prtd, substream)) {
+-		struct spx_capture_contract requested;
++	if (spx_keep_asm && prtd->spx_legacy) {
++		struct spx_pcm_contract requested;
+ 		int ret;
+ 
+ 		if (!buf)
+ 			return -ENOMEM;
+-		requested = (struct spx_capture_contract) {
++		requested = (struct spx_pcm_contract) {
+ 			.format = params_format(params),
+ 			.rate = params_rate(params),
+ 			.channels = params_channels(params),
+@@ -1177,9 +1182,9 @@ static int q6asm_dai_hw_params(struct snd_soc_component *component,
+ 			.dma_bytes = buf->bytes,
+ 			.mapped_phys = spx_map_addr(pdata, buf->addr),
+ 		};
+-		if (prtd->client_reused || prtd->capture_contract.valid) {
+-			ret = spx_capture_contract_guard(component->dev,
+-							 &prtd->capture_contract, &requested);
++		if (prtd->client_reused || prtd->pcm_contract.valid) {
++			ret = spx_pcm_contract_guard(component->dev, substream->stream,
++						     &prtd->pcm_contract, &requested);
+ 			if (ret)
+ 				return ret;
+ 		}
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+index 146ab18..5aa8816 100644
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -12,6 +12,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/spinlock.h>
+ #include <linux/kref.h>
++#include <linux/srcu.h>
+ #include <linux/of.h>
+ #include <uapi/sound/asound.h>
+ #include <uapi/sound/compress_params.h>
+@@ -23,6 +24,9 @@
+ #include "q6dsp-errno.h"
+ #include "q6dsp-common.h"
+ 
++/* Nonatomic PCM callbacks can take the ALSA stream mutex. */
++DEFINE_STATIC_SRCU(q6asm_callbacks);
++
+ static int spx_memmap_debug;
+ module_param_named(memmap_debug, spx_memmap_debug, int, 0644);
+ MODULE_PARM_DESC(memmap_debug, "SPX: dump ASM_CMD_SHARED_MEM_MAP_REGIONS payload before send");
+@@ -288,6 +292,7 @@ struct q6asm {
+ };
+ 
+ struct audio_client {
++	unsigned int pending_writes;
+ 	int session;
+ 	q6asm_cb cb;
+ 	void *priv;
+@@ -636,11 +641,46 @@ EXPORT_SYMBOL_GPL(q6asm_audio_client_free);
+  */
+ void q6asm_audio_client_rebind(struct audio_client *ac, q6asm_cb cb, void *priv)
+ {
+-	ac->cb = cb;
++	if (!cb) {
++		WRITE_ONCE(ac->cb, NULL);
++		/* Finish callbacks using the old runtime before freeing it. */
++		synchronize_srcu(&q6asm_callbacks);
++	}
+ 	ac->priv = priv;
++	/* Publish the callback only after its new private data. */
++	smp_store_release(&ac->cb, cb);
+ }
+ EXPORT_SYMBOL_GPL(q6asm_audio_client_rebind);
+ 
++static void q6asm_notify(struct audio_client *ac, u32 event, u32 token, void *payload)
++{
++	q6asm_cb cb;
++
++	guard(srcu)(&q6asm_callbacks);
++	/* Pair with the release in q6asm_audio_client_rebind(). */
++	cb = smp_load_acquire(&ac->cb);
++	if (cb)
++		cb(event, token, payload, ac->priv);
++}
++
++/* ALSA starts a new owner at frame zero. EOS leaves the host-side
++ * submission index unchanged. Never recycle an outstanding DSP buffer.
++ */
++int q6asm_rewind_playback(struct audio_client *ac)
++{
++	struct audio_port_data *port = &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
++
++	guard(spinlock_irqsave)(&ac->lock);
++	if (!port->buf || !port->num_periods)
++		return -EINVAL;
++	if (ac->pending_writes)
++		return -EBUSY;
++	port->dsp_buf = 0;
++	atomic_set(&port->hw_ptr, 0);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(q6asm_rewind_playback);
++
+ static struct audio_client *q6asm_get_audio_client(struct q6asm *a,
+ 						   int session_id)
+ {
+@@ -698,7 +738,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 			dev_dbg(ac->dev,
+ 				"SPX lifecycle basic-rsp opcode=0x%x status=0x%x session=%d token=0x%x cb_bound=%d\n",
+ 				result->opcode, result->status, session_id,
+-				hdr->token, !!ac->cb);
++				hdr->token, !!READ_ONCE(ac->cb));
+ 		switch (result->opcode) {
+ 		case ASM_SESSION_CMD_PAUSE:
+ 			client_event = ASM_CLIENT_EVENT_CMD_PAUSE_DONE;
+@@ -753,10 +793,8 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 		    result->opcode == ASM_SESSION_CMD_RUN_V2)
+ 			dev_dbg(ac->dev,
+ 				"SPX lifecycle run-done event=0x%x session=%d token=0x%x cb_bound=%d\n",
+-				client_event, session_id, hdr->token, !!ac->cb);
+-		if (ac->cb)
+-			ac->cb(client_event, hdr->token,
+-			       data->payload, ac->priv);
++				client_event, session_id, hdr->token, !!READ_ONCE(ac->cb));
++		q6asm_notify(ac, client_event, hdr->token, data->payload);
+ 
+ 		ret = 0;
+ 		goto done;
+@@ -819,7 +857,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 	case ASM_DATA_EVENT_RENDERED_EOS:
+ 		dev_dbg(ac->dev,
+ 			"SPX lifecycle rendered-eos session=%d token=0x%x cb_bound=%d\n",
+-			session_id, hdr->token, !!ac->cb);
++			session_id, hdr->token, !!READ_ONCE(ac->cb));
+ 		client_event = ASM_CLIENT_EVENT_CMD_EOS_DONE;
+ 		break;
+ 	}
+@@ -827,9 +865,13 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 	if (hdr->opcode == ASM_DATA_EVENT_RENDERED_EOS)
+ 		dev_dbg(ac->dev,
+ 			"SPX lifecycle eos-done event=0x%x session=%d token=0x%x cb_bound=%d\n",
+-			client_event, session_id, hdr->token, !!ac->cb);
+-	if (ac->cb)
+-		ac->cb(client_event, hdr->token, data->payload, ac->priv);
++			client_event, session_id, hdr->token, !!READ_ONCE(ac->cb));
++	q6asm_notify(ac, client_event, hdr->token, data->payload);
++	if (client_event == ASM_CLIENT_EVENT_DATA_WRITE_DONE) {
++		guard(spinlock_irqsave)(&ac->lock);
++		if (ac->pending_writes)
++			ac->pending_writes--;
++	}
+ 
+ done:
+ 	kref_put(&ac->refcount, q6asm_audio_client_release);
+@@ -897,8 +939,7 @@ static int q6asm_srvc_callback(struct apr_device *adev,
+ 		break;
+ 	}
+ 
+-	if (ac->cb)
+-		ac->cb(hdr->opcode, hdr->token, data->payload, ac->priv);
++	q6asm_notify(ac, hdr->opcode, hdr->token, data->payload);
+ 
+ done:
+ 	kref_put(&ac->refcount, q6asm_audio_client_release);
+@@ -1640,6 +1681,7 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
+ 
+ 	write->flags = wflags;
+ 
++	ac->pending_writes++;
+ 	port->dsp_buf++;
+ 
+ 	if (port->dsp_buf >= port->num_periods)
+@@ -1648,9 +1690,12 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
+ 	spin_unlock_irqrestore(&ac->lock, flags);
+ 	rc = apr_send_pkt(ac->adev, pkt);
+ 	if (rc == pkt_size)
+-		rc = 0;
++		return 0;
+ 
+-	return rc;
++	spin_lock_irqsave(&ac->lock, flags);
++	ac->pending_writes--;
++	spin_unlock_irqrestore(&ac->lock, flags);
++	return rc < 0 ? rc : -EIO;
+ }
+ EXPORT_SYMBOL_GPL(q6asm_write_async);
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6asm.h b/sound/soc/qcom/qdsp6/q6asm.h
+index 32d45f7..147c3ba 100644
+--- a/sound/soc/qcom/qdsp6/q6asm.h
++++ b/sound/soc/qcom/qdsp6/q6asm.h
+@@ -96,6 +96,7 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev,
+ 					      int session_id, int perf_mode);
+ void q6asm_audio_client_rebind(struct audio_client *ac, q6asm_cb cb,
+ 			       void *priv);
++int q6asm_rewind_playback(struct audio_client *ac);
+ void q6asm_audio_client_free(struct audio_client *ac);
+ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
+ 		      uint32_t msw_ts, uint32_t lsw_ts, uint32_t wflags);

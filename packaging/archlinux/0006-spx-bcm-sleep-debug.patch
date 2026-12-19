@@ -1,0 +1,32 @@
+Subject: [PATCH] interconnect: qcom: trace sleep votes changed during s2idle
+
+Report aggregated votes through dynamic debug while the voter lock
+protects them. Include equal wake and sleep values, which do not appear
+in the programmed sleep batches. This only covers updated BCMs. Leave
+the vote contents and commit ordering unchanged.
+
+diff --git a/drivers/interconnect/qcom/bcm-voter.c b/drivers/interconnect/qcom/bcm-voter.c
+--- a/drivers/interconnect/qcom/bcm-voter.c
++++ b/drivers/interconnect/qcom/bcm-voter.c
+@@ -9,6 +9,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/suspend.h>
+ 
+ #include <soc/qcom/rpmh.h>
+ #include <soc/qcom/tcs.h>
+@@ -290,6 +291,13 @@
+ 			bcm_aggregate_mask(bcm);
+ 		else
+ 			bcm_aggregate(bcm);
++
++		if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
++			dev_dbg(voter->dev, "BCM %s sleep x=%llu y=%llu wake x=%llu y=%llu\n",
++				bcm->name, bcm->vote_x[QCOM_ICC_BUCKET_SLEEP],
++				bcm->vote_y[QCOM_ICC_BUCKET_SLEEP],
++				bcm->vote_x[QCOM_ICC_BUCKET_WAKE],
++				bcm->vote_y[QCOM_ICC_BUCKET_WAKE]);
+ 	}
+ 
+ 	/*
