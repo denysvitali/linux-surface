@@ -190,6 +190,7 @@ struct venus_format {
  * @dump_core:	a flag indicating that a core dump is required
  * @ocs:	OF changeset pointer
  * @hwmode_dev:	a flag indicating that HW_CTRL_TRIGGER is used in clock driver
+ * @clk_rate:	core clock rate last requested from the clock framework, or 0
  */
 struct venus_core {
 	void __iomem *base;
@@ -251,6 +252,7 @@ struct venus_core {
 	unsigned long dump_core;
 	struct of_changeset *ocs;
 	bool hwmode_dev;
+	unsigned long clk_rate;
 };
 
 struct vdec_controls {

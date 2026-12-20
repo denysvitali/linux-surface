@@ -92,6 +92,16 @@ static int core_clks_set_rate(struct venus_core *core, unsigned long freq)
 	const struct venus_resources *res = core->res;
 	int ret, i;
 
+	/*
+	 * The PLL behind the core clocks can report a rate a few Hz away from
+	 * the requested OPP (e.g. 200000097 Hz for 200 MHz), so the clock core
+	 * never treats a repeated request as a no-op and relocks the PLL on
+	 * every buffer. Skip requests that match the last applied rate.
+	 */
+	if (freq && freq == core->clk_rate)
+		return 0;
+	core->clk_rate = 0;
+
 	ret = dev_pm_opp_set_rate(core->dev, freq);
 	if (ret)
 		return ret;
@@ -113,6 +123,8 @@ set_rates:
 	ret = clk_set_rate(core->vcodec1_clks[0], freq);
 	if (ret)
 		return ret;
+
+	core->clk_rate = freq;
 
 	return 0;
 }
@@ -1184,6 +1196,7 @@ static int core_power_v4(struct venus_core *core, int on)
 			pm_runtime_put_sync(pmctrl);
 	} else {
 		/* Drop the performance state vote */
+		core->clk_rate = 0;
 		if (core->opp_pmdomain)
 			dev_pm_opp_set_rate(dev, 0);
 
@@ -1368,6 +1381,7 @@ static int core_power_iris1(struct venus_core *core, int on)
 
 		iris1_clks_power(core, POWER_OFF);
 		vcodec_domains_disable(core);
+		core->clk_rate = 0;
 		ret = dev_pm_opp_set_rate(dev, 0);
 		if (ret)
 			dev_warn(dev, "failed to drop Iris1 OPP vote (%d)\n", ret);
@@ -1408,6 +1422,7 @@ err_clks:
 err_domains:
 	vcodec_domains_disable(core);
 err_opp:
+	core->clk_rate = 0;
 	dev_pm_opp_set_rate(dev, 0);
 	return ret;
 }
