@@ -2,19 +2,20 @@ name: Build Surface Pro X (SC8180X) Kernel
 
 on:
   push:
-    branches: ['spx/sleep-*']
+    branches: ['spx/sleep-*', 'spx/venus-*']
   workflow_dispatch:
     inputs:
       target:
         type: choice
-        options: [kernel, observe]
+        options: [kernel, observe, venus]
         default: kernel
         description: Build the trial kernel or only its baseline vote observer
 
 env:
   # A normal push keeps building the kernel. Request just the diagnostic
   # with the exact [spx-observe] marker on a dedicated commit.
-  SPX_TARGET: ${{ inputs.target || (contains(github.event.head_commit.message, '[spx-observe]') && 'observe' || 'kernel') }}
+  # spx/venus-* branches build only the matched Venus modules.
+  SPX_TARGET: ${{ inputs.target || (startsWith(github.ref_name, 'spx/venus-') && 'venus') || (contains(github.event.head_commit.message, '[spx-observe]') && 'observe' || 'kernel') }}
 
 permissions:
   contents: read
@@ -61,7 +62,12 @@ jobs:
         working-directory: dist
         run: |
           sha256sum --check SHA256SUMS
-          if [[ $SPX_TARGET == observe ]]; then
+          if [[ $SPX_TARGET == venus ]]; then
+            prefix=spx-venus
+            title="Surface Pro X Venus modules"
+            notes="Matched venus-core/dec/enc baseline and candidate for the exact perf-20261101 kernel."
+            assets=(./venus-modules.tar)
+          elif [[ $SPX_TARGET == observe ]]; then
             prefix=spx-observe
             title="Surface Pro X read-only BCM observer"
             notes="One-shot diagnostic module for the exact perf-20261101 baseline only."

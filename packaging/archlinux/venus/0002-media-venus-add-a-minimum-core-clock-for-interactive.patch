@@ -1,0 +1,65 @@
+From 622e9dfc6a222c06a3067e6e2be0e7ee8fae7ced Mon Sep 17 00:00:00 2001
+From: Denys Vitali <denys@denv.it>
+Date: Sun, 20 Dec 2026 22:42:51 +0100
+Subject: [PATCH 2/2] media: venus: add a minimum core clock for interactive
+ decoding
+
+load_scale_v4() sizes the core clock from macroblocks per second at the
+stream's frame rate. Chromium never sets one, so a 60 fps WebRTC stream is
+treated as 30 fps and the SC8180X core stays at 200 MHz. At that rate a
+1080p frame takes about 9 ms to decode and a 1440p frame about 14 ms,
+which adds directly to game streaming input latency.
+
+Add spx_min_core_mhz, a runtime floor applied while a session has work.
+The default of 0 keeps the load-based clock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ pm_helpers.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
+index 4345e61..eea0a79 100644
+--- a/drivers/media/platform/qcom/venus/pm_helpers.c
++++ b/drivers/media/platform/qcom/venus/pm_helpers.c
+@@ -8,11 +8,13 @@
+ #include <linux/interconnect.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
++#include <linux/moduleparam.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+ #include <linux/types.h>
++#include <linux/units.h>
+ #include <media/v4l2-mem2mem.h>
+ 
+ #include "core.h"
+@@ -21,6 +23,17 @@
+ #include "pm_helpers.h"
+ #include "hfi_platform.h"
+ 
++/*
++ * Minimum core clock in MHz while a session is decoding, 0 to disable.
++ * Interactive streams (cloud and console game streaming) decode one frame
++ * at a time, so decode latency rather than throughput bounds the clock;
++ * the load model assumes 30 fps and selects the lowest OPP.
++ */
++static unsigned int spx_min_core_mhz;
++module_param(spx_min_core_mhz, uint, 0644);
++MODULE_PARM_DESC(spx_min_core_mhz,
++		 "Minimum core clock in MHz while a session is active (0 = load based)");
++
+ static bool legacy_binding;
+ 
+ static int core_clks_get(struct venus_core *core)
+@@ -1278,6 +1291,8 @@ static int load_scale_v4(struct venus_inst *inst)
+ 	}
+ 
+ 	freq = max(freq_core1, freq_core2);
++	if (freq)
++		freq = max(freq, (unsigned long)READ_ONCE(spx_min_core_mhz) * HZ_PER_MHZ);
+ 
+ 	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
+ 	if (!IS_ERR(opp))

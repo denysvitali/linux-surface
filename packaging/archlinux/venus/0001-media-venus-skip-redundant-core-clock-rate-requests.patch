@@ -1,0 +1,94 @@
+From 9c6657517c9b55512fd937efb2b774c1e080dad4 Mon Sep 17 00:00:00 2001
+From: Denys Vitali <denys@denv.it>
+Date: Sun, 20 Dec 2026 22:42:30 +0100
+Subject: [PATCH 1/2] media: venus: skip redundant core clock rate requests
+
+The SC8180X video PLL reports 400000195 Hz for a 400 MHz request, so the
+200 MHz core clock reads back as 200000097 Hz. clk_set_rate() therefore
+never sees a repeated 200 MHz request as unchanged, and load_scale_v4()
+relocks the Trion PLL (with its udelay) for every queued buffer. The PLL
+relocks while the core decodes, and each OUTPUT QBUF takes about 0.45 ms.
+
+Remember the last rate applied through core_clks_set_rate() and skip
+identical requests. Forget it whenever the OPP vote is dropped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core.h       |  2 ++
+ pm_helpers.c | 15 +++++++++++++++
+ 2 files changed, 17 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+index 7119393..e02654a 100644
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -190,6 +190,7 @@ struct venus_format {
+  * @dump_core:	a flag indicating that a core dump is required
+  * @ocs:	OF changeset pointer
+  * @hwmode_dev:	a flag indicating that HW_CTRL_TRIGGER is used in clock driver
++ * @clk_rate:	core clock rate last requested from the clock framework, or 0
+  */
+ struct venus_core {
+ 	void __iomem *base;
+@@ -251,6 +252,7 @@ struct venus_core {
+ 	unsigned long dump_core;
+ 	struct of_changeset *ocs;
+ 	bool hwmode_dev;
++	unsigned long clk_rate;
+ };
+ 
+ struct vdec_controls {
+diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
+index 150578c..4345e61 100644
+--- a/drivers/media/platform/qcom/venus/pm_helpers.c
++++ b/drivers/media/platform/qcom/venus/pm_helpers.c
+@@ -92,6 +92,16 @@ static int core_clks_set_rate(struct venus_core *core, unsigned long freq)
+ 	const struct venus_resources *res = core->res;
+ 	int ret, i;
+ 
++	/*
++	 * The PLL behind the core clocks can report a rate a few Hz away from
++	 * the requested OPP (e.g. 200000097 Hz for 200 MHz), so the clock core
++	 * never treats a repeated request as a no-op and relocks the PLL on
++	 * every buffer. Skip requests that match the last applied rate.
++	 */
++	if (freq && freq == core->clk_rate)
++		return 0;
++	core->clk_rate = 0;
++
+ 	ret = dev_pm_opp_set_rate(core->dev, freq);
+ 	if (ret)
+ 		return ret;
+@@ -114,6 +124,8 @@ set_rates:
+ 	if (ret)
+ 		return ret;
+ 
++	core->clk_rate = freq;
++
+ 	return 0;
+ }
+ 
+@@ -1184,6 +1196,7 @@ static int core_power_v4(struct venus_core *core, int on)
+ 			pm_runtime_put_sync(pmctrl);
+ 	} else {
+ 		/* Drop the performance state vote */
++		core->clk_rate = 0;
+ 		if (core->opp_pmdomain)
+ 			dev_pm_opp_set_rate(dev, 0);
+ 
+@@ -1368,6 +1381,7 @@ static int core_power_iris1(struct venus_core *core, int on)
+ 
+ 		iris1_clks_power(core, POWER_OFF);
+ 		vcodec_domains_disable(core);
++		core->clk_rate = 0;
+ 		ret = dev_pm_opp_set_rate(dev, 0);
+ 		if (ret)
+ 			dev_warn(dev, "failed to drop Iris1 OPP vote (%d)\n", ret);
+@@ -1408,6 +1422,7 @@ err_clks:
+ err_domains:
+ 	vcodec_domains_disable(core);
+ err_opp:
++	core->clk_rate = 0;
+ 	dev_pm_opp_set_rate(dev, 0);
+ 	return ret;
+ }

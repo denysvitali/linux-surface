@@ -1,0 +1,951 @@
+diff -ruN a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+--- a/drivers/media/platform/qcom/venus/core.c	2026-12-20 22:43:58.331881633 +0100
++++ b/drivers/media/platform/qcom/venus/core.c	2026-12-20 22:43:58.335718247 +0100
+@@ -26,6 +26,7 @@
+ 
+ #include "core.h"
+ #include "firmware.h"
++#include "helpers.h"
+ #include "pm_helpers.h"
+ #include "hfi_venus_io.h"
+ 
+@@ -72,6 +73,8 @@
+ 	set_bit(0, &core->sys_error);
+ 	set_bit(0, &core->dump_core);
+ 	list_for_each_entry(inst, &core->instances, list)
++		venus_helper_dump_buffers(inst);
++	list_for_each_entry(inst, &core->instances, list)
+ 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
+ 	mutex_unlock(&core->lock);
+ 
+@@ -85,6 +88,12 @@
+ 
+ #define RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS 10
+ 
++static bool venus_codec_dev_active(struct device *dev)
++{
++	/* The decoder or encoder child may be absent or not yet probed. */
++	return dev && pm_runtime_active(dev);
++}
++
+ static void venus_sys_error_handler(struct work_struct *work)
+ {
+ 	struct venus_core *core =
+@@ -104,7 +113,8 @@
+ 	core->state = CORE_UNINIT;
+ 
+ 	for (i = 0; i < max_attempts; i++) {
+-		if (!pm_runtime_active(core->dev_dec) && !pm_runtime_active(core->dev_enc))
++		if (!venus_codec_dev_active(core->dev_dec) &&
++		    !venus_codec_dev_active(core->dev_enc))
+ 			break;
+ 		msleep(10);
+ 	}
+@@ -637,6 +647,7 @@
+ 	v4l2_m2m_ctx_release(inst->m2m_ctx);
+ 	v4l2_m2m_release(inst->m2m_dev);
+ 	hfi_session_destroy(inst);
++	venus_helper_free_parked_intbufs(inst);
+ 	v4l2_fh_del(&inst->fh, filp);
+ 	v4l2_fh_exit(&inst->fh);
+ 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
+diff -ruN a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+--- a/drivers/media/platform/qcom/venus/core.h	2026-12-20 22:43:58.331917674 +0100
++++ b/drivers/media/platform/qcom/venus/core.h	2026-12-20 22:43:58.335893924 +0100
+@@ -347,6 +347,28 @@
+ 	u32 flags;
+ 	struct list_head ref_list;
+ 	bool requeue;
++	bool fw_owned;
++};
++
++#define VENUS_UNMAP_LOG_SIZE	16
++
++enum venus_unmap_kind {
++	VENUS_UNMAP_INTBUF,
++	VENUS_UNMAP_DPB,
++	VENUS_UNMAP_CAPTURE,
++};
++
++/*
++ * A device address range the driver released, kept so that the address of a
++ * later firmware access fault can be attributed to a stale buffer.
++ */
++struct venus_unmap_rec {
++	dma_addr_t da;
++	u32 size;
++	u32 kind;
++	u32 type;
++	int ret;
++	unsigned long when;
+ };
+ 
+ struct clock_data {
+@@ -400,6 +422,7 @@
+  * @clk_data:	clock data per core ID
+  * @dpbbufs:	a list of decoded picture buffers
+  * @internalbufs:	a list of internal bufferes
++ * @parked_intbufs:	internal buffers the firmware did not confirm releasing
+  * @registeredbufs:	a list of registered capture bufferes
+  * @delayed_process:	a list of delayed buffers
+  * @delayed_process_work:	a work_struct for process delayed buffers
+@@ -422,6 +445,8 @@
+  * @codec_state:	current decoder API state (see DEC_STATE_)
+  * @enc_state:		current encoder API state (see ENC_STATE_)
+  * @reconf_wait:	wait queue for resolution change event
++ * @fw_cap_wait:	woken when the firmware returns a capture buffer
++ * @fw_cap_returning:	capture returns being processed by the HFI interrupt thread
+  * @subscriptions:	used to hold current events subscriptions
+  * @buf_count:		used to count number of buffers (reqbuf(0))
+  * @tss:		timestamp metadata
+@@ -449,6 +474,9 @@
+  * @state:	current state of the instance
+  * @done:	a completion for sync HFI operation
+  * @error:	an error returned during last HFI sync operation
++ * @flush_done:	counts HFI flush replies, separate from @done
++ * @flush_pending: flush replies still to consume, protected by @lock
++ * @flush_error: firmware error from any flush in the current batch
+  * @session_error:	a flag rised by HFI interface in case of session error
+  * @ops:		HFI operations
+  * @session_type:	the type of the session (decoder or encoder)
+@@ -461,6 +489,8 @@
+  * @stopping:		Decoder stream teardown is in progress
+  * @flags:	bitmask flags describing current instance mode
+  * @dpb_ids:	DPB buffer ID's
++ * @unmap_log:	recently released buffer address ranges
++ * @unmap_log_next:	next @unmap_log slot
+  */
+ struct venus_inst {
+ 	struct list_head list;
+@@ -470,6 +500,7 @@
+ 	struct clock_data clk_data;
+ 	struct list_head dpbbufs;
+ 	struct list_head internalbufs;
++	struct list_head parked_intbufs;
+ 	struct list_head registeredbufs;
+ 	struct list_head delayed_process;
+ 	struct work_struct delayed_process_work;
+@@ -495,6 +526,8 @@
+ 	enum venus_dec_state codec_state;
+ 	enum venus_enc_state enc_state;
+ 	wait_queue_head_t reconf_wait;
++	wait_queue_head_t fw_cap_wait;
++	atomic_t fw_cap_returning;
+ 	unsigned int subscriptions;
+ 	int buf_count;
+ 	struct venus_ts_metadata tss[VIDEO_MAX_FRAME];
+@@ -522,6 +555,9 @@
+ 	unsigned int state;
+ 	struct completion done;
+ 	unsigned int error;
++	struct completion flush_done;
++	unsigned int flush_pending;
++	unsigned int flush_error;
+ 	bool session_error;
+ 	const struct hfi_inst_ops *ops;
+ 	u32 session_type;
+@@ -534,6 +570,8 @@
+ 	bool stopping;
+ 	enum venus_inst_modes flags;
+ 	struct ida dpb_ids;
++	struct venus_unmap_rec unmap_log[VENUS_UNMAP_LOG_SIZE];
++	unsigned int unmap_log_next;
+ };
+ 
+ #define IS_V1(core)	((core)->res->hfi_version == HFI_VERSION_1XX)
+diff -ruN a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
+--- a/drivers/media/platform/qcom/venus/helpers.c	2026-12-20 22:43:58.331993247 +0100
++++ b/drivers/media/platform/qcom/venus/helpers.c	2026-12-20 22:43:58.336382205 +0100
+@@ -104,8 +104,98 @@
+ }
+ EXPORT_SYMBOL_GPL(venus_helper_check_codec);
+ 
++/*
++ * Log the device addresses of every buffer an instance has handed to the
++ * firmware, so that the address reported by a firmware NOC/SMMU fault can be
++ * attributed to a buffer (or shown to belong to none).  Called on a system
++ * error from the HFI interrupt thread with core->lock held; inst->lock may be
++ * held by a thread waiting for that very thread, so only try to take it.
++ */
++void venus_helper_dump_buffers(struct venus_inst *inst)
++{
++	struct device *dev = inst->core->dev;
++	struct venus_buffer *vbuf;
++	struct intbuf *buf;
++	unsigned int i;
++
++	if (!mutex_trylock(&inst->lock)) {
++		dev_err(dev, "sys error: inst %p (sid %#x) busy, buffers not dumped\n",
++			inst, inst->session_id);
++		return;
++	}
++
++	dev_err(dev, "sys error: inst %p sid %#x type %u out %ux%u cap %ux%u\n",
++		inst, inst->session_id, inst->session_type,
++		inst->width, inst->height, inst->out_width, inst->out_height);
++
++	list_for_each_entry(buf, &inst->internalbufs, list)
++		dev_err(dev, "  internal type %#x da %pad size %#zx\n",
++			buf->type, &buf->da, buf->size);
++
++	list_for_each_entry(buf, &inst->dpbbufs, list)
++		dev_err(dev, "  dpb tag %u owner %d da %pad size %#zx\n",
++			buf->dpb_out_tag, buf->owned_by, &buf->da, buf->size);
++
++	list_for_each_entry(vbuf, &inst->registeredbufs, reg_list)
++		dev_err(dev, "  registered idx %u da %pad size %#x\n",
++			vbuf->vb.vb2_buf.index, &vbuf->dma_addr, vbuf->size);
++
++	if (inst->m2m_ctx) {
++		struct v4l2_m2m_queue_ctx *qctx = &inst->m2m_ctx->cap_q_ctx;
++		struct v4l2_m2m_buffer *mb;
++		unsigned long flags;
++
++		spin_lock_irqsave(&qctx->rdy_spinlock, flags);
++		list_for_each_entry(mb, &qctx->rdy_queue, list) {
++			vbuf = to_venus_buffer(&mb->vb);
++			dev_err(dev, "  queued cap idx %u fw %d da %pad size %#x\n",
++				vbuf->vb.vb2_buf.index, READ_ONCE(vbuf->fw_owned),
++				&vbuf->dma_addr, vbuf->size);
++		}
++		spin_unlock_irqrestore(&qctx->rdy_spinlock, flags);
++	}
++
++	for (i = 0; i < VENUS_UNMAP_LOG_SIZE; i++) {
++		const struct venus_unmap_rec *rec;
++
++		rec = &inst->unmap_log[(inst->unmap_log_next + i) %
++				       VENUS_UNMAP_LOG_SIZE];
++		if (!rec->size)
++			continue;
++		dev_err(dev, "  released %s type %#x da %pad size %#x ret %d age %ums\n",
++			rec->kind == VENUS_UNMAP_INTBUF ? "internal" :
++			rec->kind == VENUS_UNMAP_DPB ? "dpb" : "capture",
++			rec->type, &rec->da, rec->size, rec->ret,
++			jiffies_to_msecs(jiffies - rec->when));
++	}
++
++	mutex_unlock(&inst->lock);
++}
++
++/*
++ * Remember a device address range the driver is about to release.  @ret is
++ * the firmware's answer to the release request, or 1 for a capture buffer the
++ * firmware had not returned.  Called with inst->lock held.
++ */
++void venus_helper_log_unmap(struct venus_inst *inst, u32 kind, u32 type,
++			    dma_addr_t da, u32 size, int ret)
++{
++	struct venus_unmap_rec *rec;
++
++	rec = &inst->unmap_log[inst->unmap_log_next++ % VENUS_UNMAP_LOG_SIZE];
++	rec->da = da;
++	rec->size = size;
++	rec->kind = kind;
++	rec->type = type;
++	rec->ret = ret;
++	rec->when = jiffies;
++}
++EXPORT_SYMBOL_GPL(venus_helper_log_unmap);
++
+ static void free_dpb_buf(struct venus_inst *inst, struct intbuf *buf)
+ {
++	venus_helper_log_unmap(inst, VENUS_UNMAP_DPB, buf->dpb_out_tag,
++			       buf->da, buf->size, buf->owned_by);
+ 	ida_free(&inst->dpb_ids, buf->dpb_out_tag);
+ 
+ 	list_del_init(&buf->list);
+@@ -320,11 +410,45 @@
+ 	return ret;
+ }
+ 
++static void intbuf_free(struct venus_inst *inst, struct intbuf *buf)
++{
++	dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
++		       buf->attrs);
++	kfree(buf);
++}
++
++/*
++ * Free internal buffers whose release the firmware did not confirm.  Only
++ * call this once the firmware session that may still reference them has been
++ * ended or aborted.
++ */
++void venus_helper_free_parked_intbufs(struct venus_inst *inst)
++{
++	struct intbuf *buf, *n;
++
++	list_for_each_entry_safe(buf, n, &inst->parked_intbufs, list) {
++		list_del_init(&buf->list);
++		intbuf_free(inst, buf);
++	}
++}
++EXPORT_SYMBOL_GPL(venus_helper_free_parked_intbufs);
++
++static void venus_log_intbuf_release(struct venus_inst *inst,
++				     struct intbuf *buf, int ret)
++{
++	venus_helper_log_unmap(inst, VENUS_UNMAP_INTBUF, buf->type, buf->da,
++			       buf->size, ret);
++	if (ret)
++		dev_warn_ratelimited(inst->core->dev,
++				     "release of internal buffer type %#x da %pad failed: %d\n",
++				     buf->type, &buf->da, ret);
++}
++
+ static int intbufs_unset_buffers(struct venus_inst *inst)
+ {
+ 	struct hfi_buffer_desc bd = {0};
+ 	struct intbuf *buf, *n;
+-	int ret = 0;
++	int ret, err = 0;
+ 
+ 	list_for_each_entry_safe(buf, n, &inst->internalbufs, list) {
+ 		bd.buffer_size = buf->size;
+@@ -334,14 +458,18 @@
+ 		bd.response_required = true;
+ 
+ 		ret = hfi_session_unset_buffers(inst, &bd);
++		venus_log_intbuf_release(inst, buf, ret);
++		if (ret) {
++			err = err ?: ret;
++			list_move_tail(&buf->list, &inst->parked_intbufs);
++			continue;
++		}
+ 
+ 		list_del_init(&buf->list);
+-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+-			       buf->attrs);
+-		kfree(buf);
++		intbuf_free(inst, buf);
+ 	}
+ 
+-	return ret;
++	return err;
+ }
+ 
+ static const unsigned int intbuf_types_1xx[] = {
+@@ -425,12 +553,14 @@
+ 		bd.response_required = true;
+ 
+ 		ret = hfi_session_unset_buffers(inst, &bd);
+-
+-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+-			       buf->attrs);
++		venus_log_intbuf_release(inst, buf, ret);
++		if (ret) {
++			list_move_tail(&buf->list, &inst->parked_intbufs);
++			continue;
++		}
+ 
+ 		list_del_init(&buf->list);
+-		kfree(buf);
++		intbuf_free(inst, buf);
+ 	}
+ 
+ 	ret = intbufs_set_buffer(inst, HFI_BUFFER_INTERNAL_SCRATCH(ver));
+@@ -570,6 +700,7 @@
+ 	struct vb2_buffer *vb = &vbuf->vb2_buf;
+ 	unsigned int type = vb->type;
+ 	struct hfi_frame_data fdata;
++	int ret;
+ 
+ 	memset(&fdata, 0, sizeof(fdata));
+ 	fdata.alloc_len = buf->size;
+@@ -612,7 +743,20 @@
+ 		fdata.offset = 0;
+ 	}
+ 
+-	return hfi_session_process_buf(inst, &fdata);
++	/*
++	 * Mark the buffer before the firmware can return it: the return is
++	 * processed on the HFI interrupt thread and would otherwise be
++	 * overwritten by this thread, leaving a returned buffer marked owned.
++	 */
++	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++	    inst->session_type == VIDC_SESSION_TYPE_DEC)
++		WRITE_ONCE(buf->fw_owned, true);
++
++	ret = hfi_session_process_buf(inst, &fdata);
++	if (ret)
++		WRITE_ONCE(buf->fw_owned, false);
++
++	return ret;
+ }
+ 
+ static bool is_dynamic_bufmode(struct venus_inst *inst)
+@@ -1664,6 +1808,7 @@
+ 		if (ret)
+ 			hfi_session_abort(inst);
+ 
++		venus_helper_free_parked_intbufs(inst);
+ 		venus_helper_free_dpb_bufs(inst);
+ 
+ 		venus_pm_load_scale(inst);
+diff -ruN a/drivers/media/platform/qcom/venus/helpers.h b/drivers/media/platform/qcom/venus/helpers.h
+--- a/drivers/media/platform/qcom/venus/helpers.h	2026-12-20 22:43:58.332030747 +0100
++++ b/drivers/media/platform/qcom/venus/helpers.h	2026-12-20 22:43:58.336578559 +0100
+@@ -14,6 +14,10 @@
+ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt);
+ struct vb2_v4l2_buffer *venus_helper_find_buf(struct venus_inst *inst,
+ 					      unsigned int type, u32 idx);
++void venus_helper_dump_buffers(struct venus_inst *inst);
++void venus_helper_free_parked_intbufs(struct venus_inst *inst);
++void venus_helper_log_unmap(struct venus_inst *inst, u32 kind, u32 type,
++			    dma_addr_t da, u32 size, int ret);
+ void venus_helper_change_dpb_owner(struct venus_inst *inst,
+ 				   struct vb2_v4l2_buffer *vbuf, unsigned int type,
+ 				   unsigned int buf_type, u32 idx);
+diff -ruN a/drivers/media/platform/qcom/venus/hfi.c b/drivers/media/platform/qcom/venus/hfi.c
+--- a/drivers/media/platform/qcom/venus/hfi.c	2026-12-20 22:43:58.332043820 +0100
++++ b/drivers/media/platform/qcom/venus/hfi.c	2026-12-20 22:43:58.336683299 +0100
+@@ -187,6 +187,7 @@
+ 
+ 	inst->state = INST_UNINIT;
+ 	init_completion(&inst->done);
++	init_completion(&inst->flush_done);
+ 	inst->ops = ops;
+ 
+ 	mutex_lock(&core->lock);
+@@ -256,6 +257,7 @@
+ 	if (ret)
+ 		return ret;
+ 
++	inst->flush_pending = 0;
+ 	inst->state = INST_INIT;
+ 
+ 	return 0;
+@@ -451,24 +453,43 @@
+ int hfi_session_flush(struct venus_inst *inst, u32 type, bool block)
+ {
+ 	const struct hfi_ops *ops = inst->core->ops;
++	unsigned long timeout = TIMEOUT;
+ 	int ret;
+ 
++	lockdep_assert_held(&inst->lock);
++
+ 	if (test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+-	reinit_completion(&inst->done);
++	/*
++	 * A source change submits an asynchronous flush from the IRQ
++	 * thread. Its reply must never complete another session command.
++	 * Keep unconsumed replies across flushes, including after a timeout.
++	 */
++	if (!inst->flush_pending) {
++		reinit_completion(&inst->flush_done);
++		WRITE_ONCE(inst->flush_error, HFI_ERR_NONE);
++	}
+ 
+ 	ret = ops->session_flush(inst, type);
+ 	if (ret)
+ 		return ret;
+ 
+-	if (block) {
+-		ret = wait_session_msg(inst, HFI_CMD_SESSION_FLUSH);
+-		if (ret)
+-			return ret;
++	inst->flush_pending++;
++	if (!block)
++		return 0;
++
++	/* There is no request ID. Wait for all flushes within one deadline. */
++	while (inst->flush_pending) {
++		timeout = wait_for_completion_timeout(&inst->flush_done, timeout);
++		if (!timeout) {
++			venus_hfi_session_timeout(inst, HFI_CMD_SESSION_FLUSH);
++			return -ETIMEDOUT;
++		}
++		inst->flush_pending--;
+ 	}
+ 
+-	return 0;
++	return READ_ONCE(inst->flush_error) == HFI_ERR_NONE ? 0 : -EIO;
+ }
+ EXPORT_SYMBOL_GPL(hfi_session_flush);
+ 
+diff -ruN a/drivers/media/platform/qcom/venus/hfi_msgs.c b/drivers/media/platform/qcom/venus/hfi_msgs.c
+--- a/drivers/media/platform/qcom/venus/hfi_msgs.c	2026-12-20 22:43:58.332149028 +0100
++++ b/drivers/media/platform/qcom/venus/hfi_msgs.c	2026-12-20 22:43:58.337383923 +0100
+@@ -543,8 +543,9 @@
+ {
+ 	struct hfi_msg_session_flush_done_pkt *pkt = packet;
+ 
+-	inst->error = pkt->error_type;
+-	complete(&inst->done);
++	if (pkt->error_type != HFI_ERR_NONE)
++		WRITE_ONCE(inst->flush_error, pkt->error_type);
++	complete(&inst->flush_done);
+ 	if (inst->ops->flush_done)
+ 		inst->ops->flush_done(inst);
+ }
+diff -ruN a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+--- a/drivers/media/platform/qcom/venus/vdec.c	2026-12-20 22:43:58.332426060 +0100
++++ b/drivers/media/platform/qcom/venus/vdec.c	2026-12-20 22:43:58.339325798 +0100
+@@ -22,6 +22,18 @@
+ #include "vdec.h"
+ #include "pm_helpers.h"
+ 
++static bool drc_debug;
++module_param(drc_debug, bool, 0644);
++MODULE_PARM_DESC(drc_debug,
++		 "Log decoder state transitions around source changes, drain and streamoff");
++
++#define vdec_drc_dbg(inst, fmt, ...)					\
++	do {								\
++		if (READ_ONCE(drc_debug))				\
++			dev_info((inst)->core->dev_dec, "dec: drc: " fmt, \
++				 ##__VA_ARGS__);			\
++	} while (0)
++
+ /*
+  * Three resons to keep MPLANE formats (despite that the number of planes
+  * currently is one):
+@@ -559,6 +571,10 @@
+ 
+ 	mutex_lock(&inst->lock);
+ 
++	vdec_drc_dbg(inst, "decoder_cmd %u state %u streamon out %u cap %u\n",
++		     cmd->cmd, inst->codec_state, inst->streamon_out,
++		     inst->streamon_cap);
++
+ 	if (cmd->cmd == V4L2_DEC_CMD_STOP) {
+ 		/*
+ 		 * Implement V4L2_DEC_CMD_STOP by enqueue an empty buffer on
+@@ -1000,6 +1016,9 @@
+ 		inst->num_output_bufs = *num_buffers;
+ 
+ 		mutex_lock(&inst->lock);
++		vdec_drc_dbg(inst, "capture queue_setup %u buffers %ux%u state %u\n",
++			     *num_buffers, inst->width, inst->height,
++			     inst->codec_state);
+ 		if (inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP)
+ 			inst->codec_state = VENUS_DEC_STATE_STOPPED;
+ 		mutex_unlock(&inst->lock);
+@@ -1082,6 +1101,9 @@
+ 
+ 	inst->next_buf_last = false;
+ 
++	/* Drop the previous sequence's DPBs that the firmware gave back. */
++	venus_helper_free_dpb_bufs(inst);
++
+ 	ret = venus_helper_alloc_dpb_bufs(inst);
+ 	if (ret)
+ 		goto err;
+@@ -1192,10 +1214,13 @@
+ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct venus_inst *inst = vb2_get_drv_priv(q);
++	u32 state;
+ 	int ret;
+ 
+ 	mutex_lock(&inst->lock);
+ 
++	state = inst->codec_state;
++
+ 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		ret = vdec_start_capture(inst);
+ 	} else {
+@@ -1214,6 +1239,11 @@
+ 		ret = vdec_start_output(inst);
+ 	}
+ 
++	vdec_drc_dbg(inst, "streamon %s state %u -> %u reconfig %u streamon out %u cap %u ret %d\n",
++		     V4L2_TYPE_IS_CAPTURE(q->type) ? "capture" : "output",
++		     state, inst->codec_state, inst->reconfig,
++		     inst->streamon_out, inst->streamon_cap, ret);
++
+ 	if (ret)
+ 		goto error;
+ 
+@@ -1228,32 +1258,134 @@
+ 	return ret;
+ }
+ 
+-static void vdec_cancel_dst_buffers(struct venus_inst *inst)
++/*
++ * Capture buffers handed to the firmware stay on the m2m ready queue until it
++ * returns them: count the ones it still holds.
++ */
++static unsigned int vdec_fw_owned_cap(struct venus_inst *inst)
++{
++	struct v4l2_m2m_queue_ctx *qctx = &inst->m2m_ctx->cap_q_ctx;
++	struct v4l2_m2m_buffer *mb;
++	unsigned int n = 0;
++	unsigned long flags;
++
++	spin_lock_irqsave(&qctx->rdy_spinlock, flags);
++	list_for_each_entry(mb, &qctx->rdy_queue, list)
++		if (READ_ONCE(to_venus_buffer(&mb->vb)->fw_owned))
++			n++;
++	spin_unlock_irqrestore(&qctx->rdy_spinlock, flags);
++
++	return n;
++}
++
++/*
++ * The firmware has returned every capture buffer and the HFI interrupt thread
++ * has finished with them.  A returned buffer leaves the ready queue before it
++ * is completed to vb2, so also wait for the returns in flight: the count is
++ * raised before the buffer is taken off the queue and read after the queue.
++ */
++static bool vdec_fw_cap_returned(struct venus_inst *inst)
++{
++	return !vdec_fw_owned_cap(inst) &&
++	       !atomic_read_acquire(&inst->fw_cap_returning);
++}
++
++/*
++ * Warn when capture buffers are about to be returned to userspace while the
++ * firmware has not handed them back: userspace may free (unmap) them while
++ * the firmware can still write a decoded picture into them.
++ */
++static void vdec_check_fw_owned_cap(struct venus_inst *inst, const char *where,
++				    int ret)
++{
++	unsigned int n = vdec_fw_owned_cap(inst);
++
++	if (n)
++		dev_warn_ratelimited(inst->core->dev_dec,
++				     "dec: %s in state %u returns %u capture buffers the firmware still owns (ret %d)\n",
++				     where, inst->codec_state, n, ret);
++}
++
++static void vdec_cancel_dst_buffers(struct venus_inst *inst, int ret)
+ {
+ 	struct vb2_v4l2_buffer *buf;
+ 
++	vdec_check_fw_owned_cap(inst, "cancel", ret);
++
+ 	while ((buf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx)))
+ 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+ }
+ 
++#define VDEC_FW_CAP_WAIT_MS	200
++
++/*
++ * Give the firmware a bounded time to hand back the capture buffers a flush
++ * releases; the flush reply may precede the returns.  The caller holds
++ * inst->lock, which the HFI interrupt thread does not take when returning
++ * buffers (vdec_buf_done()).  A system or session error wakes the wait early:
++ * the firmware is then being reset and returns nothing.
++ */
++static void vdec_wait_fw_cap(struct venus_inst *inst, int flush_ret)
++{
++	struct venus_core *core = inst->core;
++	unsigned long start = jiffies;
++	unsigned int n = vdec_fw_owned_cap(inst);
++	bool returned;
++
++	if (vdec_fw_cap_returned(inst) || test_bit(0, &core->sys_error) ||
++	    READ_ONCE(inst->session_error))
++		return;
++
++	wait_event_timeout(inst->fw_cap_wait,
++			   vdec_fw_cap_returned(inst) ||
++			   test_bit(0, &core->sys_error) ||
++			   READ_ONCE(inst->session_error),
++			   msecs_to_jiffies(VDEC_FW_CAP_WAIT_MS));
++
++	returned = vdec_fw_cap_returned(inst);
++	dev_info_ratelimited(core->dev_dec,
++			     "dec: flush (ret %d) left %u capture buffers with the firmware, %s after %u ms\n",
++			     flush_ret, n,
++			     returned ? "returned" : "not returned",
++			     jiffies_to_msecs(jiffies - start));
++}
++
+ static int vdec_stop_capture(struct venus_inst *inst)
+ {
+ 	int ret = 0;
++	int flush_ret = 0;
+ 
+ 	switch (inst->codec_state) {
+ 	case VENUS_DEC_STATE_DECODING:
+-		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+-		fallthrough;
+ 	case VENUS_DEC_STATE_DRAIN:
++		/*
++		 * A drain still decodes into the queued capture buffers; take
++		 * them back from the firmware before userspace may free them.
++		 * Frames still pending are dropped with the queue anyway.
++		 */
++		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+ 		inst->codec_state = VENUS_DEC_STATE_STOPPED;
+ 		inst->drain_active = false;
+-		fallthrough;
++		vdec_wait_fw_cap(inst, ret);
++		vdec_cancel_dst_buffers(inst, ret);
++		break;
++	case VENUS_DEC_STATE_STOPPED:
+ 	case VENUS_DEC_STATE_SEEK:
+-		vdec_cancel_dst_buffers(inst);
++		/*
++		 * Capture buffers queued after a drain or a seek flush were
++		 * sent to the firmware, which still holds them.  This path
++		 * could not fail before: keep ignoring a flush error.
++		 */
++		if (vdec_fw_owned_cap(inst))
++			flush_ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT,
++						      true);
++		vdec_wait_fw_cap(inst, flush_ret);
++		vdec_cancel_dst_buffers(inst, flush_ret);
+ 		break;
+ 	case VENUS_DEC_STATE_DRC:
+ 		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
+ 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
++		vdec_wait_fw_cap(inst, ret);
+ 		venus_helper_free_dpb_bufs(inst);
+ 		break;
+ 	default:
+@@ -1290,17 +1422,26 @@
+ {
+ 	struct venus_inst *inst = vb2_get_drv_priv(q);
+ 	int ret = -EINVAL;
++	u32 state;
+ 
+ 	vdec_pm_get_put(inst);
+ 
+ 	mutex_lock(&inst->lock);
+ 	WRITE_ONCE(inst->stopping, true);
++	state = inst->codec_state;
+ 
+ 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+ 		ret = vdec_stop_capture(inst);
+ 	else
+ 		ret = vdec_stop_output(inst);
+ 
++	vdec_drc_dbg(inst, "streamoff %s state %u -> %u ret %d\n",
++		     V4L2_TYPE_IS_CAPTURE(q->type) ? "capture" : "output",
++		     state, inst->codec_state, ret);
++
++	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		vdec_check_fw_owned_cap(inst, "stop capture", ret);
++
+ 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
+ 
+ 	if (ret)
+@@ -1351,6 +1492,7 @@
+ 	/* The failed session is gone; a later one on this handle starts clean. */
+ 	WRITE_ONCE(inst->session_error, false);
+ 
++	venus_helper_free_parked_intbufs(inst);
+ 	venus_helper_free_dpb_bufs(inst);
+ 	venus_pm_load_scale(inst);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
+@@ -1376,9 +1518,14 @@
+ 	struct venus_buffer *buf = to_venus_buffer(vbuf);
+ 
+ 	mutex_lock(&inst->lock);
+-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
++		venus_helper_log_unmap(inst, VENUS_UNMAP_CAPTURE, vb->index,
++				       buf->dma_addr, buf->size,
++				       READ_ONCE(buf->fw_owned));
++		WRITE_ONCE(buf->fw_owned, false);
+ 		if (!list_empty(&inst->registeredbufs))
+ 			list_del_init(&buf->reg_list);
++	}
+ 	mutex_unlock(&inst->lock);
+ 
+ 	inst->buf_count--;
+@@ -1396,8 +1543,17 @@
+ 
+ 	mutex_lock(&inst->lock);
+ 
++	/*
++	 * A buffer cancelled by STREAMOFF keeps its mark.  It is set again when
++	 * the buffer is sent to the firmware, so one that is not (held back in
++	 * DRC, or queued before STREAMON) must not count as owned by it.
++	 */
++	WRITE_ONCE(to_venus_buffer(vbuf)->fw_owned, false);
++
+ 	if (inst->next_buf_last && V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
+ 	    inst->codec_state == VENUS_DEC_STATE_DRC) {
++		vdec_drc_dbg(inst, "capture index %u returned as LAST on queue\n",
++			     vb->index);
+ 		vbuf->flags |= V4L2_BUF_FLAG_LAST;
+ 		vbuf->sequence = inst->sequence_cap++;
+ 		vbuf->field = V4L2_FIELD_NONE;
+@@ -1423,9 +1579,9 @@
+ 	.buf_queue = vdec_vb2_buf_queue,
+ };
+ 
+-static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
+-			  u32 tag, u32 bytesused, u32 data_offset, u32 flags,
+-			  u32 hfi_flags, u64 timestamp_us)
++static void __vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
++			    u32 tag, u32 bytesused, u32 data_offset, u32 flags,
++			    u32 hfi_flags, u64 timestamp_us)
+ {
+ 	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
+ 	struct vb2_v4l2_buffer *vbuf;
+@@ -1441,10 +1597,18 @@
+ 
+ 	vbuf = venus_helper_find_buf(inst, type, tag);
+ 	if (!vbuf) {
++		if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++		    buf_type == inst->opb_buftype)
++			dev_warn_ratelimited(inst->core->dev_dec,
++					     "dec: firmware returned capture tag %u (flags %#x) after the driver released it\n",
++					     tag, hfi_flags);
+ 		venus_helper_change_dpb_owner(inst, vbuf, type, buf_type, tag);
+ 		return;
+ 	}
+ 
++	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		WRITE_ONCE(to_venus_buffer(vbuf)->fw_owned, false);
++
+ 	vbuf->flags = flags;
+ 	vbuf->field = V4L2_FIELD_NONE;
+ 	vb = &vbuf->vb2_buf;
+@@ -1494,12 +1658,34 @@
+ 		if (vbuf->flags & V4L2_BUF_FLAG_LAST) {
+ 			const struct v4l2_event ev = { .type = V4L2_EVENT_EOS };
+ 
++			vdec_drc_dbg(inst, "firmware LAST capture tag %u hfi_flags %#x state %u\n",
++				     tag, hfi_flags, inst->codec_state);
+ 			v4l2_event_queue_fh(&inst->fh, &ev);
+ 
+ 			if (inst->codec_state == VENUS_DEC_STATE_DRAIN) {
+ 				inst->drain_active = false;
+ 				inst->codec_state = VENUS_DEC_STATE_STOPPED;
+ 			}
++
++			/*
++			 * SC8180X VP9 firmware marks the empty EOS buffer
++			 * DROP_FRAME | SYNCFRAME. It has no picture or
++			 * timestamp metadata and completes a normal drain.
++			 */
++			if (!bytesused && buf_type == inst->opb_buftype &&
++			    inst->hfi_codec == HFI_VIDEO_CODEC_VP9 &&
++			    hfi_flags == (HFI_BUFFERFLAG_EOS |
++					  HFI_BUFFERFLAG_SYNCFRAME |
++					  HFI_BUFFERFLAG_DROP_FRAME) &&
++			    !(flags & V4L2_BUF_FLAG_ERROR) &&
++			    !READ_ONCE(inst->error) && !READ_ONCE(inst->session_error) &&
++			    !test_bit(0, &inst->core->sys_error)) {
++				vbuf->flags = V4L2_BUF_FLAG_LAST;
++				vb->planes[0].data_offset = 0;
++				vb->timestamp = 0;
++				v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
++				return;
++			}
+ 		} else {
+ 			if (!bytesused)
+ 				state = VB2_BUF_STATE_ERROR;
+@@ -1532,6 +1718,31 @@
+ 	v4l2_m2m_buf_done(vbuf, state);
+ }
+ 
++static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
++			  u32 tag, u32 bytesused, u32 data_offset, u32 flags,
++			  u32 hfi_flags, u64 timestamp_us)
++{
++	bool cap = buf_type != HFI_BUFFER_INPUT;
++
++	/*
++	 * vdec_wait_fw_cap() waits for returns to complete: count this one
++	 * before the buffer leaves the m2m queue and wake the waiter after it
++	 * has been completed.
++	 */
++	if (cap)
++		atomic_inc(&inst->fw_cap_returning);
++
++	__vdec_buf_done(inst, buf_type, tag, bytesused, data_offset, flags,
++			hfi_flags, timestamp_us);
++
++	if (cap) {
++		/* The buffer is complete before the waiter sees the count drop. */
++		smp_mb__before_atomic();
++		atomic_dec(&inst->fw_cap_returning);
++		wake_up(&inst->fw_cap_wait);
++	}
++}
++
+ static void vdec_event_change(struct venus_inst *inst,
+ 			      struct hfi_event_data *ev_data, bool sufficient)
+ {
+@@ -1590,13 +1801,28 @@
+ 	dev_dbg(dev, VDBGM "event %s sufficient resources (%ux%u)\n",
+ 		sufficient ? "" : "not", ev_data->width, ev_data->height);
+ 
++	vdec_drc_dbg(inst, "source change %ssufficient %ux%u count %u state %u streamon out %u cap %u\n",
++		     sufficient ? "" : "in", ev_data->width, ev_data->height,
++		     ev_data->buf_count, inst->codec_state,
++		     inst->streamon_out, inst->streamon_cap);
++
+ 	switch (inst->codec_state) {
+ 	case VENUS_DEC_STATE_INIT:
+ 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
+ 		break;
+ 	case VENUS_DEC_STATE_DECODING:
+ 	case VENUS_DEC_STATE_DRAIN:
+-		inst->codec_state = VENUS_DEC_STATE_DRC;
++		/*
++		 * The OUTPUT queue was restarted while the CAPTURE queue was
++		 * stopped, e.g. after a drain or seek with a new stream. No
++		 * picture is pending on CAPTURE, so there is nothing to end
++		 * with a LAST buffer and no STREAMOFF will follow: the client
++		 * sets up CAPTURE as for the first sequence.
++		 */
++		if (inst->streamon_cap)
++			inst->codec_state = VENUS_DEC_STATE_DRC;
++		else
++			inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
+ 		break;
+ 	default:
+ 		break;
+@@ -1620,6 +1846,7 @@
+ 
+ 	inst->next_buf_last = true;
+ 	inst->reconfig = true;
++	vdec_drc_dbg(inst, "source change -> state %u\n", inst->codec_state);
+ 	v4l2_event_queue_fh(&inst->fh, &ev);
+ 	if (venus_hfi_sequence_diag(inst->core))
+ 		dev_info(dev, "session diag source_change queued sid=%#x state=%u width=%u height=%u count=%u error=%#x\n",
+@@ -1641,6 +1868,7 @@
+ 	switch (event) {
+ 	case EVT_SESSION_ERROR:
+ 		WRITE_ONCE(inst->session_error, true);
++		wake_up(&inst->fw_cap_wait);
+ 		venus_helper_vb2_queue_error(inst);
+ 		dev_err_ratelimited(dev, "dec: event session error %x\n", inst->error);
+ 		break;
+@@ -1752,6 +1980,7 @@
+ 	INIT_LIST_HEAD(&inst->dpbbufs);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
+ 	INIT_LIST_HEAD(&inst->internalbufs);
++	INIT_LIST_HEAD(&inst->parked_intbufs);
+ 	INIT_LIST_HEAD(&inst->list);
+ 	mutex_init(&inst->lock);
+ 	mutex_init(&inst->ctx_q_lock);
+@@ -1766,6 +1995,8 @@
+ 	inst->bit_depth = VIDC_BITDEPTH_8;
+ 	inst->pic_struct = HFI_INTERLACE_FRAME_PROGRESSIVE;
+ 	init_waitqueue_head(&inst->reconf_wait);
++	init_waitqueue_head(&inst->fw_cap_wait);
++	atomic_set(&inst->fw_cap_returning, 0);
+ 	inst->nonblock = file->f_flags & O_NONBLOCK;
+ 
+ 	venus_helper_init_instance(inst);
+diff -ruN a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+--- a/drivers/media/platform/qcom/venus/venc.c	2026-12-20 22:43:58.332505487 +0100
++++ b/drivers/media/platform/qcom/venus/venc.c	2026-12-20 22:43:58.339827881 +0100
+@@ -1191,6 +1191,7 @@
+ 	if (ret || inst->session_error)
+ 		hfi_session_abort(inst);
+ 
++	venus_helper_free_parked_intbufs(inst);
+ 	mutex_unlock(&inst->lock);
+ 
+ 	venus_pm_load_scale(inst);
+@@ -1472,6 +1473,7 @@
+ 	INIT_LIST_HEAD(&inst->dpbbufs);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
+ 	INIT_LIST_HEAD(&inst->internalbufs);
++	INIT_LIST_HEAD(&inst->parked_intbufs);
+ 	INIT_LIST_HEAD(&inst->list);
+ 	mutex_init(&inst->lock);
+ 	mutex_init(&inst->ctx_q_lock);
