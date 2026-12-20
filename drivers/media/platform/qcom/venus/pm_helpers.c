@@ -8,11 +8,13 @@
 #include <linux/interconnect.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/moduleparam.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/types.h>
+#include <linux/units.h>
 #include <media/v4l2-mem2mem.h>
 
 #include "core.h"
@@ -20,6 +22,17 @@
 #include "hfi_venus_io.h"
 #include "pm_helpers.h"
 #include "hfi_platform.h"
+
+/*
+ * Minimum core clock in MHz while a session is decoding, 0 to disable.
+ * Interactive streams (cloud and console game streaming) decode one frame
+ * at a time, so decode latency rather than throughput bounds the clock;
+ * the load model assumes 30 fps and selects the lowest OPP.
+ */
+static unsigned int spx_min_core_mhz;
+module_param(spx_min_core_mhz, uint, 0644);
+MODULE_PARM_DESC(spx_min_core_mhz,
+		 "Minimum core clock in MHz while a session is active (0 = load based)");
 
 static bool legacy_binding;
 
@@ -1278,6 +1291,8 @@ static int load_scale_v4(struct venus_inst *inst)
 	}
 
 	freq = max(freq_core1, freq_core2);
+	if (freq)
+		freq = max(freq, (unsigned long)READ_ONCE(spx_min_core_mhz) * HZ_PER_MHZ);
 
 	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
 	if (!IS_ERR(opp))
