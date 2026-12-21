@@ -27,7 +27,7 @@ mkdir "$work/build" dist
 cp -a packaging/archlinux/. "$work/build/"
 target=${SPX_TARGET:-kernel}
 case "$target" in
-observe|venus) base=d2d015477aefb81c9cc1cd11d59dd8fc5f766316 ;;
+observe|venus|audio) base=d2d015477aefb81c9cc1cd11d59dd8fc5f766316 ;;
 kernel) base=$(sed -n 's/^_commit=//p' "$work/build/PKGBUILD") ;;
 *) exit 2 ;;
 esac
@@ -89,8 +89,8 @@ export MAKEFLAGS="-j$(nproc)" PKGEXT=.pkg.tar.xz
 if [[ $SPX_TARGET == observe ]]; then
     exec bash -euo pipefail observe/build.sh
 fi
-if [[ $SPX_TARGET == venus ]]; then
-    exec bash -euo pipefail venus/build.sh
+if [[ $SPX_TARGET == venus || $SPX_TARGET == audio ]]; then
+    exec bash -euo pipefail "$SPX_TARGET/build.sh"
 fi
 makepkg --cleanbuild --noconfirm
 cmp config src/linux/.config
@@ -121,8 +121,8 @@ CONTAINER
 stage=artifacts
 if [[ $target == observe ]]; then
     cp build/{spx_bcm_observe.ko,imports.txt,build-info.txt} "$GITHUB_WORKSPACE/dist/"
-elif [[ $target == venus ]]; then
-    cp build/{venus-modules.tar,build-info.txt} "$GITHUB_WORKSPACE/dist/"
+elif [[ $target == venus || $target == audio ]]; then
+    cp "build/$target-modules.tar" build/build-info.txt "$GITHUB_WORKSPACE/dist/"
 else
     cp build/{*.pkg.tar.xz,trial-build.tar.zst,build-info.txt} "$GITHUB_WORKSPACE/dist/"
 fi
@@ -135,8 +135,8 @@ fi
 cd "$GITHUB_WORKSPACE/dist"
 if [[ $target == observe ]]; then
     sha256sum spx_bcm_observe.ko imports.txt build-info.txt > SHA256SUMS
-elif [[ $target == venus ]]; then
-    sha256sum venus-modules.tar build-info.txt > SHA256SUMS
+elif [[ $target == venus || $target == audio ]]; then
+    sha256sum "$target-modules.tar" build-info.txt > SHA256SUMS
 else
     sha256sum ./*.pkg.tar.xz trial-build.tar.zst build-info.txt > SHA256SUMS
 fi

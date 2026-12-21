@@ -2,20 +2,20 @@ name: Build Surface Pro X (SC8180X) Kernel
 
 on:
   push:
-    branches: ['spx/sleep-*', 'spx/venus-*']
+    branches: ['spx/sleep-*', 'spx/venus-*', 'spx/audio-*']
   workflow_dispatch:
     inputs:
       target:
         type: choice
-        options: [kernel, observe, venus]
+        options: [kernel, observe, venus, audio]
         default: kernel
         description: Build the trial kernel or only its baseline vote observer
 
 env:
   # A normal push keeps building the kernel. Request just the diagnostic
   # with the exact [spx-observe] marker on a dedicated commit.
-  # spx/venus-* branches build only the matched Venus modules.
-  SPX_TARGET: ${{ inputs.target || (startsWith(github.ref_name, 'spx/venus-') && 'venus') || (contains(github.event.head_commit.message, '[spx-observe]') && 'observe' || 'kernel') }}
+  # spx/venus-* branches and spx/audio-* build only the matched Venus or q6asm modules.
+  SPX_TARGET: ${{ inputs.target || (startsWith(github.ref_name, 'spx/venus-') && 'venus') || (startsWith(github.ref_name, 'spx/audio-') && 'audio') || (contains(github.event.head_commit.message, '[spx-observe]') && 'observe' || 'kernel') }}
 
 permissions:
   contents: read
@@ -67,6 +67,11 @@ jobs:
             title="Surface Pro X Venus modules"
             notes="Matched venus-core/dec/enc baseline and candidate for the exact perf-20261101 kernel."
             assets=(./venus-modules.tar)
+          elif [[ $SPX_TARGET == audio ]]; then
+            prefix=spx-audio
+            title="Surface Pro X q6asm modules"
+            notes="Matched q6asm/q6asm-dai baseline and candidate for the exact perf-20261101 kernel."
+            assets=(./audio-modules.tar)
           elif [[ $SPX_TARGET == observe ]]; then
             prefix=spx-observe
             title="Surface Pro X read-only BCM observer"
