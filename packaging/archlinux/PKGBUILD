@@ -7,7 +7,7 @@
 pkgname=linux-spx-mainline
 _commit=20c34494e31b8cb410a65007c5b412d5a9c34e7b
 pkgver=7.3rc2.20261222
-pkgrel=4
+pkgrel=5
 pkgdesc='Surface Pro X mainline kernel, modules and DTB (verification build)'
 arch=('aarch64')
 url='https://github.com/linux-surface/kernel'
@@ -25,6 +25,7 @@ source=("linux-spx-${_commit:0:12}.tar.zst"
         '0008-spx-rpmh-tcs.patch'
         '0009-spx-ngd-s2idle-poweroff.patch'
         '0010-spx-speaker-port-s2idle.patch'
+        '0011-spx-ngd-remove-channels.patch'
         'fastrpc-sdsp-probe-quarantine.patch'
         'venus-decoder-fault-20261130-0001.patch'
         'venus-decoder-fault-20261130-0002.patch'
@@ -45,7 +46,8 @@ sha256sums=('SKIP'
             'e73e565d0c1af6d2896924e972021fbf6a45183af2342ea809f4946ded0d4689'
             '1e331d5ef02902c0cdcd6fd95914e2e23f3b071ab0a2cd6e8bd4fd6e36d3a809'
             '36c4d24e7fc0314388ed8fca9b8d3b89f8de1a5259b55dbd3484331e8b2aa167'
-            '2170d01d4add1a6c6d27818a93b29c7578c588e3f2210d4ba43c137914f9b4c3'
+            '39b9aebd5124c23368994f3a8a514e5e6a7700beb388e6185d3c8e3dae7689af'
+            '0611a6480a84c7868aacb45d4e9490bc4a117ae739a2a6e390af13a741932944'
             '3bcb77f2cfaed723b26e1880e3723559ccd4e0bd58e34b290c4360ed441a9941'
             '973cb3c6a212dbe02bc00354824465b4260863905279d54f32e36b5a17be8960'
             'ce1e1aa5e680449685a509da3774a5de68f8c6ff8c60a1aeaca9131dd09af379'
@@ -55,7 +57,7 @@ sha256sums=('SKIP'
             'd7d07bc59aa842136a744ba9dafdf41c3263781dc763debf989ff05614ec4e68'
             '3d6c57e0730c19c91e74cd47c3994b617d041b03a2bc3cba4e8dfa4af9655122'
             '65e1ef2b36652d522ba4a741c2aa7f3a833f78fa2df3ce0c739d06a0f30f1345'
-            '07172945c4b16181e0fca631d6c81e57639df183fc504a535899347e36ca45fc')
+            '12b0956081af8b239cc35a66452f73d6247c7b20bf3743000a7b208b048dfd76')
 
 prepare() {
   local file key

@@ -14,8 +14,8 @@ open.
 With spx_s2idle_port_stop=1, disconnect the retained SLIMbus stream and
 stop the port once the DSP has confirmed the pause of every PCM. Start
 and connect them again after all devices have resumed. This is the order
-of a normal close and open. The DSP session stays open. It is off by
-default.
+of a normal close and open. The codec's port interrupt stays masked
+meanwhile. The DSP session stays open. It is off by default.
 
 diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 --- a/sound/soc/codecs/wcd934x.c
@@ -28,7 +28,15 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
  };
  
  /*
-@@ -6005,6 +6006,63 @@
+@@ -574,6 +575,7 @@
+ 	struct wcd_mbhc *mbhc;
+ 	struct wcd_mbhc_config mbhc_cfg;
+ 	struct wcd_mbhc_intr intr_ids;
++	int spx_slim_irq;
+ 	bool mbhc_started;
+ 	struct mutex micb_lock;
+ 	u32 micb_ref[WCD934X_MAX_MICBIAS];
+@@ -6005,6 +6007,70 @@
  	return ret;
  }
  
@@ -48,10 +56,15 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 +	    !of_machine_is_compatible("microsoft,surface-pro-x"))
 +		return 0;
 +
++	/* The port close interrupt would still use the bus while it powers down. */
++	if (wcd->spx_slim_irq > 0)
++		disable_irq(wcd->spx_slim_irq);
 +	ret = slim_stream_disable(dai_data->sruntime);
 +	if (!ret)
 +		ret = slim_stream_unprepare(dai_data->sruntime);
 +	if (ret) {
++		if (wcd->spx_slim_irq > 0)
++			enable_irq(wcd->spx_slim_irq);
 +		dev_err(wcd->dev, "SPX: speaker stream disconnect failed: %d\n", ret);
 +		return ret;
 +	}
@@ -79,6 +92,8 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 +		if (ret)
 +			slim_stream_unprepare(dai_data->sruntime);
 +	}
++	if (wcd->spx_slim_irq > 0)
++		enable_irq(wcd->spx_slim_irq);
 +	if (ret) {
 +		dev_err(wcd->dev, "SPX: speaker stream reconnect failed: %d\n", ret);
 +		return ret;
@@ -92,7 +107,7 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
  static const struct snd_soc_component_driver wcd934x_component_drv = {
  	.probe = wcd934x_comp_probe,
  	.remove = wcd934x_comp_remove,
-@@ -6016,6 +6074,8 @@
+@@ -6016,6 +6082,8 @@
  	.dapm_routes = wcd934x_audio_map,
  	.num_dapm_routes = ARRAY_SIZE(wcd934x_audio_map),
  	.set_jack = wcd934x_codec_set_jack,
@@ -101,6 +116,14 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
  	.endianness = 1,
  };
  
+@@ -6128,6 +6196,7 @@
+ 						"slim", wcd);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "Failed to request slimbus irq\n");
++		wcd->spx_slim_irq = irq;
+ 	} else {
+ 		dev_warn(dev,
+ 			 "No codec IRQ; SLIMbus port errors will be polled (BAM/PIO path is independent)\n");
 diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
 --- a/sound/soc/qcom/qdsp6/q6afe-dai.c
 +++ b/sound/soc/qcom/qdsp6/q6afe-dai.c

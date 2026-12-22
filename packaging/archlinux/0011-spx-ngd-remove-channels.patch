@@ -1,0 +1,132 @@
+Subject: [PATCH] slimbus: qcom-ngd: opt in to removing a stream's channels
+
+Enabling a stream sends DEF_ACT_CHAN to the bus manager on the ADSP. On
+disable, the core only sends the standard reconfiguration messages, which
+this driver drops because the manager does not take them. The channels
+thus stay scheduled for as long as the ADSP runs.
+
+On a Surface Pro X, the ADSP kept the bus powered through s2idle and never
+slept, even with the AFE port stopped, the port disconnected and the NGD
+power vote released. Without any stream since boot, it slept.
+
+With spx_remove_channels=1, send the CHAN_CTRL remove request and
+RECONFIG_NOW, as Qualcomm's own driver does, and report a failure to the
+caller. No other controller implements disable_stream. It is off by
+default.
+
+diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
+--- a/drivers/slimbus/qcom-ngd-ctrl.c
++++ b/drivers/slimbus/qcom-ngd-ctrl.c
+@@ -89,6 +89,7 @@
+ #define SLIM_USR_MC_DEFINE_CHAN		0x20
+ #define SLIM_USR_MC_DEF_ACT_CHAN	0x21
+ #define SLIM_USR_MC_CHAN_CTRL		0x23
++#define SLIM_USR_CHAN_REMOVE		(2 << 6)
+ #define SLIM_USR_MC_RECONFIG_NOW	0x24
+ #define SLIM_USR_MC_REQ_BW		0x28
+ #define SLIM_USR_MC_CONNECT_SRC		0x2C
+@@ -242,6 +243,11 @@
+ MODULE_PARM_DESC(spx_s2idle_poweroff,
+ 		 "Surface Pro X: with spx_s2idle_retain, release the NGD power vote in s2idle after blocking all register access");
+ 
++static bool spx_remove_channels;
++module_param(spx_remove_channels, bool, 0444);
++MODULE_PARM_DESC(spx_remove_channels,
++		 "Remove a disabled stream's channels from the ADSP bus manager");
++
+ static bool spx_pio_mode;
+ module_param(spx_pio_mode, bool, 0644);
+ MODULE_PARM_DESC(spx_pio_mode,
+@@ -1926,6 +1932,66 @@
+ 	return coef;
+ }
+ 
++/*
++ * The bus manager runs on the ADSP and never sees the core reconfiguration
++ * messages, see qcom_slim_ngd_xfer_msg(). Undo DEF_ACT_CHAN explicitly, or the
++ * manager keeps the channels scheduled and the bus powered.
++ */
++static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
++{
++	struct slim_device *sdev = rt->dev;
++	struct slim_controller *ctrl = sdev->ctrl;
++	struct slim_val_inf msg = {0};
++	u8 wbuf[SLIM_MSGQ_BUF_LEN];
++	u8 rbuf[SLIM_MSGQ_BUF_LEN];
++	struct slim_msg_txn txn = {0,};
++	int i, ret;
++
++	if (rt->num_ports > SLIM_MSGQ_BUF_LEN - 6)
++		return -EINVAL;
++
++	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
++	txn.dt = SLIM_MSG_DEST_LOGICALADDR;
++	txn.la = SLIM_LA_MGR;
++	txn.msg = &msg;
++	msg.wbuf = wbuf;
++	msg.rbuf = rbuf;
++
++	ret = slim_alloc_txn_tid(ctrl, &txn);
++	if (ret)
++		return ret;
++	/* Per protocol, only the last 5 bits identify the client. */
++	wbuf[msg.num_bytes++] = SLIM_USR_CHAN_REMOVE | (sdev->laddr & 0x1f);
++	wbuf[msg.num_bytes++] = txn.tid;
++	for (i = 0; i < rt->num_ports; i++)
++		wbuf[msg.num_bytes++] = rt->ports[i].ch.id;
++	txn.mc = SLIM_USR_MC_CHAN_CTRL;
++	txn.rl = msg.num_bytes + 4;
++	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
++	if (ret)
++		goto err;
++
++	ret = slim_alloc_txn_tid(ctrl, &txn);
++	if (ret)
++		return ret;
++	wbuf[0] = txn.tid;
++	wbuf[1] = sdev->laddr;
++	msg.num_bytes = 2;
++	txn.mc = SLIM_USR_MC_RECONFIG_NOW;
++	txn.rl = msg.num_bytes + 4;
++	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
++	if (ret)
++		goto err;
++	dev_info(&sdev->dev, "SPX: removed %d SLIMbus channels\n", rt->num_ports);
++
++	return 0;
++err:
++	slim_free_txn_tid(ctrl, &txn);
++	dev_err(&sdev->dev, "SPX: channel removal MC:0x%x failed: %d\n", txn.mc, ret);
++
++	return ret;
++}
++
+ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
+ {
+ 	struct slim_device *sdev = rt->dev;
+@@ -3215,6 +3281,8 @@
+ 	ctrl->ctrl.clkgear = SLIM_MAX_CLK_GEAR;
+ 	ctrl->ctrl.get_laddr = qcom_slim_ngd_get_laddr;
+ 	ctrl->ctrl.enable_stream = qcom_slim_ngd_enable_stream;
++	if (spx_remove_channels)
++		ctrl->ctrl.disable_stream = qcom_slim_ngd_disable_stream;
+ 	ctrl->ctrl.xfer_msg = qcom_slim_ngd_xfer_msg;
+ 	ctrl->ctrl.wakeup = NULL;
+ 	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
+diff --git a/drivers/slimbus/stream.c b/drivers/slimbus/stream.c
+--- a/drivers/slimbus/stream.c
++++ b/drivers/slimbus/stream.c
+@@ -419,8 +419,11 @@
+ 	if (!stream->ports || !stream->num_ports)
+ 		return -EINVAL;
+ 
+-	if (ctrl->disable_stream)
+-		ctrl->disable_stream(stream);
++	if (ctrl->disable_stream) {
++		ret = ctrl->disable_stream(stream);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = slim_do_transfer(ctrl, &txn);
+ 	if (ret)
