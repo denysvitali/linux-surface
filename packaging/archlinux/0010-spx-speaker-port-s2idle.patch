@@ -5,16 +5,17 @@ stopped. With that port started, the ADSP did not sleep at all in s2idle
 and AOSD, CXSD and DDR stayed at zero, even with the NGD power vote
 released.
 
-The stop was avoided because playback froze the platform early in bring-
-up. That freeze also happened with the stop disabled, and was then
+The stop was avoided because playback froze the platform early in
+bring-up. That freeze also happened with the stop disabled, and was then
 traced to a wrong SMMU stream ID. Closing the microphone has sent the
 same stop to another port ever since, and the port restarted on the next
 open.
 
 With spx_s2idle_port_stop=1, disconnect the retained SLIMbus stream and
-stop the port once every PCM is suspended. Start and connect them again
-after all devices have resumed. This is the order of a normal close and
-open. The DSP session stays open. It is off by default.
+stop the port once the DSP has confirmed the pause of every PCM. Start
+and connect them again after all devices have resumed. This is the order
+of a normal close and open. The DSP session stays open. It is off by
+default.
 
 diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 --- a/sound/soc/codecs/wcd934x.c
@@ -174,6 +175,102 @@ diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
  };
  
  static void of_q6afe_parse_dai_data(struct device *dev,
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -114,6 +114,7 @@
+ 	bool spx_run_issued;
+ 	bool spx_pm_transition;
+ 	bool spx_run_pending;
++	bool spx_pause_pending;
+ 	unsigned int spx_pending_writes;
+ 	unsigned int spx_deferred_reads;
+ 	bool spx_deferred_elapsed;
+@@ -435,6 +436,8 @@
+ 	}
+ }
+ 
++static DECLARE_WAIT_QUEUE_HEAD(spx_pause_wait);
++
+ static void spx_event_handler(uint32_t opcode, uint32_t token,
+ 			  void *payload, void *priv)
+ {
+@@ -449,6 +452,10 @@
+ 	switch (opcode) {
+ 	case ASM_CLIENT_EVENT_CMD_PAUSE_DONE:
+ 	case ASM_CLIENT_EVENT_CMD_RUN_DONE:
++		if (opcode == ASM_CLIENT_EVENT_CMD_PAUSE_DONE) {
++			WRITE_ONCE(prtd->spx_pause_pending, false);
++			wake_up(&spx_pause_wait);
++		}
+ 		if (result->status) {
+ 			prtd->spx_pm_error = -EIO;
+ 			prtd->spx_run_pending = false;
+@@ -913,9 +920,12 @@
+ 		prtd->state = Q6ASM_STREAM_PAUSED;
+ 		prtd->spx_run_pending = false;
+ 		cancel_delayed_work(&prtd->write_watchdog);
++		WRITE_ONCE(prtd->spx_pause_pending, true);
+ 		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
+-		if (ret < 0)
++		if (ret < 0) {
++			WRITE_ONCE(prtd->spx_pause_pending, false);
+ 			prtd->spx_pm_error = ret;
++		}
+ 		dev_info(prtd->substream->pcm->card->dev,
+ 			 "SPX: retained ASM pause sent direction=%d pending-writes=%u error=%d\n",
+ 			 prtd->substream->stream, prtd->spx_pending_writes,
+@@ -1929,6 +1939,42 @@
+ 	SND_SOC_DAPM_AIF_OUT("MM_UL8", "MultiMedia8 Capture", 0, SND_SOC_NOPM, 0, 0),
+ };
+ 
++/*
++ * Surface Pro X: the suspend trigger cannot sleep, so it only sends the pause.
++ * The machine driver calls this in s2idle before it stops the speaker port.
++ * User space is frozen: no PCM can open or close meanwhile.
++ */
++static int q6asm_dai_spx_suspend(struct snd_soc_component *component)
++{
++	struct snd_pcm_substream *substream;
++	struct snd_soc_pcm_runtime *rtd;
++	struct q6asm_dai_rtd *prtd;
++	int stream;
++
++	for_each_card_rtds(component->card, rtd) {
++		if (!rtd->dai_link->dynamic || !rtd->pcm)
++			continue;
++		for_each_pcm_streams(stream) {
++			substream = rtd->pcm->streams[stream].substream;
++			if (!substream || !substream->runtime)
++				continue;
++			prtd = substream->runtime->private_data;
++			if (!prtd || !prtd->spx_legacy)
++				continue;
++			if (!wait_event_timeout(spx_pause_wait,
++						!READ_ONCE(prtd->spx_pause_pending),
++						msecs_to_jiffies(1000))) {
++				dev_err(component->dev, "SPX: speaker stream pause failed: timeout\n");
++				return -ETIMEDOUT;
++			}
++			if (READ_ONCE(prtd->spx_pm_error))
++				return prtd->spx_pm_error;
++		}
++	}
++
++	return 0;
++}
++
+ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
+ 	.name			= DRV_NAME,
+ 	.open			= q6asm_dai_open,
+@@ -1939,6 +1985,7 @@
+ 	.ack			= q6asm_dai_ack,
+ 	.pointer		= q6asm_dai_pointer,
+ 	.pcm_new		= q6asm_dai_pcm_new,
++	.suspend		= q6asm_dai_spx_suspend,
+ 	.compress_ops		= &q6asm_dai_compress_ops,
+ 	.dapm_widgets		= q6asm_dapm_widgets,
+ 	.num_dapm_widgets	= ARRAY_SIZE(q6asm_dapm_widgets),
 diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
 --- a/sound/soc/qcom/sdm845.c
 +++ b/sound/soc/qcom/sdm845.c
@@ -189,7 +286,7 @@ diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
  struct sdm845_snd_data {
  	struct snd_soc_jack jack;
  	bool jack_setup;
-@@ -718,6 +723,57 @@
+@@ -718,6 +723,69 @@
  };
  MODULE_DEVICE_TABLE(of, sdm845_snd_device_id);
  
@@ -225,6 +322,18 @@ diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
 +	struct snd_soc_pcm_runtime *rtd;
 +	int ret = 0;
 +
++	/* Every front end shares one DSP component: wait there for the pauses. */
++	for_each_card_rtds(card, rtd) {
++		if (!rtd->dai_link->dynamic)
++			continue;
++		cpu = snd_soc_rtd_to_cpu(rtd, 0)->component;
++		if (cpu->driver->suspend)
++			ret = cpu->driver->suspend(cpu);
++		if (ret)
++			return ret;
++		break;
++	}
++
 +	for_each_card_rtds(card, rtd) {
 +		if (snd_soc_rtd_to_cpu(rtd, 0)->id != SLIMBUS_2_RX ||
 +		    !rtd->dai_link->no_pcm)
@@ -247,7 +356,7 @@ diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
  /* Quiesce SPX user PCMs before device PM, retaining every BE/DAPM route. */
  static int sdm845_spx_pm_prepare(struct device *dev)
  {
-@@ -739,11 +795,25 @@
+@@ -739,11 +807,25 @@
  		count++;
  	}
  	dev_info(dev, "SPX: early PCM-only suspend prepared %u frontends\n", count);
