@@ -1,0 +1,269 @@
+Subject: [PATCH] ASoC: qcom: q6asm-dai: survive an overrun of the SPX capture
+
+User space is frozen before the kernel suspends, so a running recording
+overruns and ALSA stops it. The DSP still returns its queued buffers. The
+driver counted them as progress, ran out of ring and failed the suspend
+with -EOVERFLOW. The recorder could not restart either: prepare returned
+-EBUSY for the rest of the stream's life. Buffers still queued in the
+parked session then broke the next open too.
+
+Count the reads the DSP holds. Ignore the completions of a stopped capture,
+and pause and flush the session before its ring is used again or the DSP
+session is suspended. Let prepare restart a stopped capture this way.
+Remember that a session is suspended across close and open, so that the
+next s2idle does not pause it twice.
+
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -524,7 +524,9 @@
+ 		prtd->spx_deferred_elapsed = false;
+ 		break;
+ 	case ASM_CLIENT_EVENT_CMD_EOS_DONE:
+-		prtd->state = Q6ASM_STREAM_STOPPED;
++		/* A capture may have been restarted since its STOP. */
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++			prtd->state = Q6ASM_STREAM_STOPPED;
+ 		break;
+ 	case ASM_CLIENT_EVENT_DATA_WRITE_DONE:
+ 		prtd->n_write_done++;
+@@ -550,6 +552,9 @@
+ 		requeue_write = true;
+ 		break;
+ 	case ASM_CLIENT_EVENT_DATA_READ_DONE:
++		/* A stopped ring is flushed before it is used again. */
++		if (prtd->state == Q6ASM_STREAM_STOPPED)
++			break;
+ 		prtd->n_write_done++;
+ 		spx_advance_period(prtd);
+ 		/* Record the replacement before dropping our lock for ALSA. */
+@@ -629,6 +634,42 @@
+ 	}
+ }
+ 
++/* Start an overrun capture again with an empty ring; START follows. */
++static int spx_capture_restart(struct device *dev, struct q6asm_dai_rtd *prtd)
++{
++	unsigned long flags;
++	int ret, i;
++
++	ret = q6asm_flush_reads(prtd->audio_client, prtd->stream_id);
++	if (ret < 0) {
++		dev_err(dev, "SPX: capture restart failed: %d\n", ret);
++		return ret;
++	}
++
++	spin_lock_irqsave(&prtd->lock, flags);
++	prtd->pcm_irq_pos = 0;
++	prtd->n_write_done = 0;
++	prtd->spx_deferred_reads = 0;
++	prtd->spx_deferred_elapsed = false;
++	prtd->spx_started = false;
++	prtd->spx_run_issued = false;
++	prtd->spx_run_pending = false;
++	prtd->spx_pm_transition = false;
++	prtd->spx_pm_error = 0;
++	prtd->spx_capture_prepared = true;
++	prtd->state = Q6ASM_STREAM_RUNNING;
++	spin_unlock_irqrestore(&prtd->lock, flags);
++
++	for (i = 0; i < prtd->periods; i++) {
++		ret = q6asm_read(prtd->audio_client, prtd->stream_id);
++		if (ret)
++			return ret < 0 ? ret : -EIO;
++	}
++	dev_info(dev, "SPX: capture restarted after an overrun\n");
++
++	return 0;
++}
++
+ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 			     struct snd_pcm_substream *substream)
+ {
+@@ -706,6 +747,8 @@
+ 				dev_info(dev, "SPX: initial capture prepare retained unchanged\n");
+ 				return 0;
+ 			}
++			if (prtd->state == Q6ASM_STREAM_STOPPED)
++				return spx_capture_restart(dev, prtd);
+ 			dev_err(dev, "SPX: repeated retained capture prepare is unsupported\n");
+ 			return -EBUSY;
+ 		}
+@@ -804,6 +847,14 @@
+ 		goto routing_err;
+ 	}
+ 
++	if (prtd->client_reused && substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
++		ret = q6asm_flush_reads(prtd->audio_client, prtd->stream_id);
++		if (ret < 0) {
++			dev_err(dev, "SPX: parked capture flush failed: %d\n", ret);
++			return ret;
++		}
++	}
++
+ 	if (prtd->client_reused) {
+ 		/* Keep late events detached until the new runtime and route
+ 		 * are ready, before submitting any new reads or writes.
+@@ -1015,6 +1066,9 @@
+ 	    pdata->parked[substream->stream][stream_id]) {
+ 		prtd->audio_client = pdata->parked[substream->stream][stream_id];
+ 		pdata->parked[substream->stream][stream_id] = NULL;
++		/* A suspended session stays so until its next RUN. */
++		prtd->spx_dsp_suspended =
++			pdata->parked_level[substream->stream][stream_id] > 1;
+ 		pdata->parked_level[substream->stream][stream_id] = 0;
+ 		prtd->client_reused = true;
+ 		prtd->pcm_contract =
+@@ -1127,6 +1181,8 @@
+ 	    fe_dai < ARRAY_SIZE(pdata->parked[0])) {
+ 		q6asm_audio_client_rebind(prtd->audio_client, NULL, NULL);
+ 		pdata->parked[substream->stream][fe_dai] = prtd->audio_client;
++		pdata->parked_level[substream->stream][fe_dai] =
++			prtd->spx_dsp_suspended ? 2 : 0;
+ 		asm_parked = true;
+ 		pdata->parked_pcm_contract[substream->stream][fe_dai] =
+ 			prtd->pcm_contract;
+@@ -1966,7 +2022,11 @@
+ 			if (!ac || *reached >= level)
+ 				continue;
+ 			if (!*reached) {
+-				ret = q6asm_cmd(ac, 1, CMD_PAUSE);
++				ret = 0;
++				if (stream == SNDRV_PCM_STREAM_CAPTURE)
++					ret = q6asm_flush_reads(ac, 1);
++				if (!ret)
++					ret = q6asm_cmd(ac, 1, CMD_PAUSE);
+ 				if (ret < 0)
+ 					return ret;
+ 				*reached = 1;
+@@ -1996,6 +2056,7 @@
+ 	struct snd_pcm_substream *substream;
+ 	struct snd_soc_pcm_runtime *rtd;
+ 	struct q6asm_dai_rtd *prtd;
++	bool stopped;
+ 
+ 	for_each_card_rtds(component->card, rtd) {
+ 		if (!rtd->dai_link->dynamic || !rtd->pcm)
+@@ -2013,11 +2074,25 @@
+ 				dev_err(component->dev, "SPX: speaker stream pause failed: timeout\n");
+ 				return -ETIMEDOUT;
+ 			}
+-			if (READ_ONCE(prtd->spx_pm_error))
++			/*
++			 * The recorder is frozen before the kernel suspends, so
++			 * its stream has overrun and got STOP, not a pause.
++			 */
++			stopped = stream == SNDRV_PCM_STREAM_CAPTURE &&
++				  prtd->state == Q6ASM_STREAM_STOPPED;
++			if (!stopped && READ_ONCE(prtd->spx_pm_error))
+ 				return prtd->spx_pm_error;
+-			if (level < 2 || prtd->state != Q6ASM_STREAM_PAUSED ||
+-			    prtd->spx_dsp_suspended)
++			if (level < 2 || prtd->spx_dsp_suspended ||
++			    (!stopped && prtd->state != Q6ASM_STREAM_PAUSED))
+ 				continue;
++			if (stopped) {
++				ret = q6asm_flush_reads(prtd->audio_client, prtd->stream_id);
++				if (!ret)
++					ret = q6asm_cmd(prtd->audio_client,
++							prtd->stream_id, CMD_PAUSE);
++				if (ret < 0)
++					goto err;
++			}
+ 			ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_SUSPEND);
+ 			if (ret < 0)
+ 				goto err;
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -293,6 +293,7 @@
+ 
+ struct audio_client {
+ 	unsigned int pending_writes;
++	unsigned int pending_reads;
+ 	int session;
+ 	q6asm_cb cb;
+ 	void *priv;
+@@ -681,6 +682,39 @@
+ }
+ EXPORT_SYMBOL_GPL(q6asm_rewind_playback);
+ 
++/*
++ * Take back the read buffers a stopped capture left in the DSP and restart the
++ * ring at its first period. Returns 1 if this paused the session, 0 if no
++ * buffer was outstanding.
++ */
++int q6asm_flush_reads(struct audio_client *ac, uint32_t stream_id)
++{
++	struct audio_port_data *port = &ac->port[SNDRV_PCM_STREAM_CAPTURE];
++	unsigned int before = READ_ONCE(ac->pending_reads);
++	int ret, i;
++
++	if (before) {
++		ret = q6asm_cmd(ac, stream_id, CMD_PAUSE);
++		if (ret < 0)
++			return ret;
++		ret = q6asm_cmd(ac, stream_id, CMD_FLUSH);
++		if (ret < 0)
++			return ret;
++		for (i = 0; i < 20 && READ_ONCE(ac->pending_reads); i++)
++			usleep_range(1000, 2000);
++		dev_info(ac->dev, "SPX: flushed %u capture buffers, %u not returned\n",
++			 before, READ_ONCE(ac->pending_reads));
++	}
++
++	guard(spinlock_irqsave)(&ac->lock);
++	ac->pending_reads = 0;
++	port->dsp_buf = 0;
++	atomic_set(&port->hw_ptr, 0);
++
++	return before ? 1 : 0;
++}
++EXPORT_SYMBOL_GPL(q6asm_flush_reads);
++
+ static struct audio_client *q6asm_get_audio_client(struct q6asm *a,
+ 						   int session_id)
+ {
+@@ -828,6 +862,10 @@
+ 		break;
+ 	case ASM_DATA_EVENT_READ_DONE_V2:
+ 		client_event = ASM_CLIENT_EVENT_DATA_READ_DONE;
++		scoped_guard(spinlock_irqsave, &ac->lock) {
++			if (ac->pending_reads)
++				ac->pending_reads--;
++		}
+ 		if (ac->io_mode & ASM_SYNC_IO_MODE) {
+ 			struct asm_data_cmd_read_v2_done *done = data->payload;
+ 			phys_addr_t phys;
+@@ -1566,13 +1604,17 @@
+ 
+ 	if (port->dsp_buf >= port->num_periods)
+ 		port->dsp_buf = 0;
++	ac->pending_reads++;
+ 
+ 	spin_unlock_irqrestore(&ac->lock, flags);
+ 	rc = apr_send_pkt(ac->adev, pkt);
+ 	if (rc == pkt_size)
+-		rc = 0;
+-	else
+-		pr_err("read op[0x%x]rc[%d]\n", pkt->hdr.opcode, rc);
++		return 0;
++
++	pr_err("read op[0x%x]rc[%d]\n", pkt->hdr.opcode, rc);
++	guard(spinlock_irqsave)(&ac->lock);
++	if (ac->pending_reads)
++		ac->pending_reads--;
+ 
+ 	return rc;
+ }
+diff --git a/sound/soc/qcom/qdsp6/q6asm.h b/sound/soc/qcom/qdsp6/q6asm.h
+--- a/sound/soc/qcom/qdsp6/q6asm.h
++++ b/sound/soc/qcom/qdsp6/q6asm.h
+@@ -97,6 +97,7 @@
+ void q6asm_audio_client_rebind(struct audio_client *ac, q6asm_cb cb,
+ 			       void *priv);
+ int q6asm_rewind_playback(struct audio_client *ac);
++int q6asm_flush_reads(struct audio_client *ac, uint32_t stream_id);
+ void q6asm_audio_client_free(struct audio_client *ac);
+ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
+ 		      uint32_t msw_ts, uint32_t lsw_ts, uint32_t wflags);
