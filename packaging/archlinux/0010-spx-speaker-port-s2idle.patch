@@ -19,6 +19,10 @@ meanwhile, and its port setup is written again, because the interface
 device forgets it when the bus loses power. The DSP session stays open.
 It is off by default.
 
+A microphone that is open when s2idle starts is treated the same way:
+its port stops and starts, and its codec port setup is written again.
+Its stream already follows the PCM's own suspend and resume.
+
 diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 --- a/sound/soc/codecs/wcd934x.c
 +++ b/sound/soc/codecs/wcd934x.c
@@ -30,22 +34,25 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
  };
  
  /*
-@@ -574,6 +575,7 @@
+@@ -574,6 +575,9 @@
  	struct wcd_mbhc *mbhc;
  	struct wcd_mbhc_config mbhc_cfg;
  	struct wcd_mbhc_intr intr_ids;
 +	int spx_slim_irq;
++	bool spx_asleep;
++	bool spx_irq_masked;
  	bool mbhc_started;
  	struct mutex micb_lock;
  	u32 micb_ref[WCD934X_MAX_MICBIAS];
-@@ -6005,6 +6007,101 @@
+@@ -6005,6 +6009,136 @@
  	return ret;
  }
  
 +/*
 + * Surface Pro X: disconnect the retained speaker stream before the SLIMbus
 + * controller loses power, and connect it again afterwards. Only the machine
-+ * driver calls these, around s2idle, with every PCM already suspended.
++ * driver calls these, around s2idle, with every PCM already suspended. An open
++ * microphone's stream follows its own suspend and resume triggers.
 + */
 +static int wcd934x_spx_suspend(struct snd_soc_component *component)
 +{
@@ -53,20 +60,23 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 +	struct wcd_slim_codec_dai_data *dai_data = &wcd->dai[AIF1_PB];
 +	int ret;
 +
-+	dai_data->spx_stream_asleep = false;
-+	if (!spx_persist_stream || !dai_data->spx_stream_started ||
-+	    !of_machine_is_compatible("microsoft,surface-pro-x"))
++	if (!of_machine_is_compatible("microsoft,surface-pro-x"))
 +		return 0;
 +
++	wcd->spx_asleep = true;
 +	/* The port close interrupt would still use the bus while it powers down. */
-+	if (wcd->spx_slim_irq > 0)
++	if (wcd->spx_slim_irq > 0 && !wcd->spx_irq_masked) {
 +		disable_irq(wcd->spx_slim_irq);
++		wcd->spx_irq_masked = true;
++	}
++	dai_data->spx_stream_asleep = false;
++	if (!spx_persist_stream || !dai_data->spx_stream_started)
++		return 0;
++
 +	ret = slim_stream_disable(dai_data->sruntime);
 +	if (!ret)
 +		ret = slim_stream_unprepare(dai_data->sruntime);
 +	if (ret) {
-+		if (wcd->spx_slim_irq > 0)
-+			enable_irq(wcd->spx_slim_irq);
 +		dev_err(wcd->dev, "SPX: speaker stream disconnect failed: %d\n", ret);
 +		return ret;
 +	}
@@ -82,22 +92,37 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 +				     struct wcd_slim_codec_dai_data *dai_data)
 +{
 +	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
++	bool rx = dai_data->sconfig.direction == SNDRV_PCM_STREAM_PLAYBACK;
++	int ret, cfg = WCD934X_SLIM_WATER_MARK_VAL;
 +	struct wcd934x_slim_ch *ch;
 +	u16 payload = 0;
-+	int ret;
 +
++	if (rx && spx_pgd_rx_port_cfg >= 0)
++		cfg = spx_pgd_rx_port_cfg;
 +	list_for_each_entry(ch, &dai_data->slim_ch_list, list)
 +		payload |= BIT(ch->shift);
 +	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
-+		ret = regmap_write(wcd->if_regmap,
-+				   WCD934X_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port),
-+				   payload);
-+		if (!ret)
++		if (rx) {
 +			ret = regmap_write(wcd->if_regmap,
-+					   WCD934X_SLIM_PGD_RX_PORT_CFG(ch->port),
-+					   spx_pgd_rx_port_cfg >= 0 ?
-+					   spx_pgd_rx_port_cfg :
-+					   WCD934X_SLIM_WATER_MARK_VAL);
++					   WCD934X_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port),
++					   payload);
++			if (!ret)
++				ret = regmap_write(wcd->if_regmap,
++						   WCD934X_SLIM_PGD_RX_PORT_CFG(ch->port),
++						   cfg);
++		} else {
++			ret = regmap_write(wcd->if_regmap,
++					   WCD934X_SLIM_PGD_TX_PORT_MULTI_CHNL_0(ch->port),
++					   payload & 0xff);
++			if (!ret)
++				ret = regmap_write(wcd->if_regmap,
++						   WCD934X_SLIM_PGD_TX_PORT_MULTI_CHNL_1(ch->port),
++						   payload >> 8);
++			if (!ret)
++				ret = regmap_write(wcd->if_regmap,
++						   WCD934X_SLIM_PGD_TX_PORT_CFG(ch->port),
++						   cfg);
++		}
 +		if (ret)
 +			return ret;
 +	}
@@ -110,29 +135,45 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 +{
 +	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
 +	struct wcd_slim_codec_dai_data *dai_data = &wcd->dai[AIF1_PB];
-+	int ret;
++	bool asleep = dai_data->spx_stream_asleep;
++	int i, err, ret = 0, count = 0;
 +
-+	if (!dai_data->spx_stream_asleep)
++	if (!wcd->spx_asleep)
 +		return 0;
 +
++	wcd->spx_asleep = false;
++	/* A stream has its channel list from hw_params until hw_free. */
++	for (i = 0; i < NUM_CODEC_DAIS; i++) {
++		if (!wcd->dai[i].sconfig.chs)
++			continue;
++		err = wcd934x_spx_restore_ports(component, &wcd->dai[i]);
++		if (err)
++			ret = err;
++		else
++			count++;
++	}
 +	/* The next start trigger retries a failure. */
 +	dai_data->spx_stream_asleep = false;
-+	ret = wcd934x_spx_restore_ports(component, dai_data);
-+	if (!ret)
++	if (!ret && asleep) {
 +		ret = slim_stream_prepare(dai_data->sruntime, &dai_data->sconfig);
-+	if (!ret) {
-+		ret = slim_stream_enable(dai_data->sruntime);
-+		if (ret)
-+			slim_stream_unprepare(dai_data->sruntime);
++		if (!ret) {
++			ret = slim_stream_enable(dai_data->sruntime);
++			if (ret)
++				slim_stream_unprepare(dai_data->sruntime);
++		}
++		dai_data->spx_stream_started = !ret;
 +	}
-+	if (wcd->spx_slim_irq > 0)
++	if (wcd->spx_irq_masked)
 +		enable_irq(wcd->spx_slim_irq);
++	wcd->spx_irq_masked = false;
 +	if (ret) {
 +		dev_err(wcd->dev, "SPX: speaker stream reconnect failed: %d\n", ret);
 +		return ret;
 +	}
-+	dai_data->spx_stream_started = true;
-+	dev_info(wcd->dev, "SPX: speaker stream reconnected after s2idle\n");
++	if (count)
++		dev_info(wcd->dev, "SPX: codec ports restored for %d streams\n", count);
++	if (asleep)
++		dev_info(wcd->dev, "SPX: speaker stream reconnected after s2idle\n");
 +
 +	return 0;
 +}
@@ -140,7 +181,7 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
  static const struct snd_soc_component_driver wcd934x_component_drv = {
  	.probe = wcd934x_comp_probe,
  	.remove = wcd934x_comp_remove,
-@@ -6016,6 +6113,8 @@
+@@ -6016,6 +6150,8 @@
  	.dapm_routes = wcd934x_audio_map,
  	.num_dapm_routes = ARRAY_SIZE(wcd934x_audio_map),
  	.set_jack = wcd934x_codec_set_jack,
@@ -149,7 +190,7 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
  	.endianness = 1,
  };
  
-@@ -6128,6 +6227,7 @@
+@@ -6128,6 +6264,7 @@
  						"slim", wcd);
  		if (ret)
  			return dev_err_probe(dev, ret, "Failed to request slimbus irq\n");
@@ -164,35 +205,49 @@ diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
  	struct q6afe_port *port[AFE_PORT_MAX];
  	struct q6afe_port_config port_config[AFE_PORT_MAX];
  	bool is_port_started[AFE_PORT_MAX];
-+	bool spx_port_asleep;
++	bool spx_port_asleep[AFE_PORT_MAX];
  	struct q6afe_dai_priv_data priv[AFE_PORT_MAX];
  };
  
-@@ -1092,6 +1093,52 @@
+@@ -1092,6 +1093,71 @@
  		0, SND_SOC_NOPM, 0, 0),
  };
  
++static const struct {
++	int id;
++	const char *name;
++} spx_sleep_ports[] = {
++	{ SLIMBUS_2_RX, "speaker" },
++	{ SLIMBUS_0_TX, "microphone" },
++};
++
 +/*
-+ * Surface Pro X: a started speaker port keeps the ADSP awake. Only the machine
++ * Surface Pro X: a started SLIMbus port keeps the ADSP awake. Only the machine
 + * driver calls these, around s2idle, with every PCM already suspended.
 + */
 +static int q6afe_dai_spx_suspend(struct snd_soc_component *component)
 +{
 +	struct q6afe_dai_data *dai_data = dev_get_drvdata(component->dev);
-+	int ret;
++	int i, id, ret;
 +
-+	if (!of_machine_is_compatible("microsoft,surface-pro-x") ||
-+	    !dai_data->is_port_started[SLIMBUS_2_RX])
++	if (!of_machine_is_compatible("microsoft,surface-pro-x"))
 +		return 0;
 +
-+	ret = q6afe_port_stop(dai_data->port[SLIMBUS_2_RX]);
-+	if (ret) {
-+		dev_err(component->dev, "SPX: speaker port stop failed: %d\n", ret);
-+		return ret;
++	for (i = 0; i < ARRAY_SIZE(spx_sleep_ports); i++) {
++		id = spx_sleep_ports[i].id;
++		if (!dai_data->is_port_started[id])
++			continue;
++		ret = q6afe_port_stop(dai_data->port[id]);
++		if (ret) {
++			dev_err(component->dev, "SPX: %s port stop failed: %d\n",
++				spx_sleep_ports[i].name, ret);
++			return ret;
++		}
++		dai_data->is_port_started[id] = false;
++		dai_data->spx_port_asleep[id] = true;
++		dev_info(component->dev, "SPX: %s port stopped for s2idle\n",
++			 spx_sleep_ports[i].name);
 +	}
-+	dai_data->is_port_started[SLIMBUS_2_RX] = false;
-+	dai_data->spx_port_asleep = true;
-+	dev_info(component->dev, "SPX: speaker port stopped for s2idle\n");
 +
 +	return 0;
 +}
@@ -200,28 +255,33 @@ diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
 +static int q6afe_dai_spx_resume(struct snd_soc_component *component)
 +{
 +	struct q6afe_dai_data *dai_data = dev_get_drvdata(component->dev);
-+	int ret;
++	int i, id, err, ret = 0;
 +
-+	if (!dai_data->spx_port_asleep)
-+		return 0;
-+
-+	/* The port keeps its configuration. The next prepare retries a failure. */
-+	dai_data->spx_port_asleep = false;
-+	ret = q6afe_port_start(dai_data->port[SLIMBUS_2_RX]);
-+	if (ret) {
-+		dev_err(component->dev, "SPX: speaker port restart failed: %d\n", ret);
-+		return ret;
++	for (i = 0; i < ARRAY_SIZE(spx_sleep_ports); i++) {
++		id = spx_sleep_ports[i].id;
++		if (!dai_data->spx_port_asleep[id])
++			continue;
++		/* The port keeps its configuration. The next prepare retries. */
++		dai_data->spx_port_asleep[id] = false;
++		err = q6afe_port_start(dai_data->port[id]);
++		if (err) {
++			dev_err(component->dev, "SPX: %s port restart failed: %d\n",
++				spx_sleep_ports[i].name, err);
++			ret = err;
++			continue;
++		}
++		dai_data->is_port_started[id] = true;
++		dev_info(component->dev, "SPX: %s port restarted after s2idle\n",
++			 spx_sleep_ports[i].name);
 +	}
-+	dai_data->is_port_started[SLIMBUS_2_RX] = true;
-+	dev_info(component->dev, "SPX: speaker port restarted after s2idle\n");
 +
-+	return 0;
++	return ret;
 +}
 +
  static const struct snd_soc_component_driver q6afe_dai_component = {
  	.name		= "q6afe-dai-component",
  	.dapm_widgets = q6afe_dai_widgets,
-@@ -1099,7 +1146,8 @@
+@@ -1099,7 +1165,8 @@
  	.dapm_routes = q6afe_dapm_routes,
  	.num_dapm_routes = ARRAY_SIZE(q6afe_dapm_routes),
  	.of_xlate_dai_name = q6dsp_audio_ports_of_xlate_dai_name,
@@ -342,7 +402,7 @@ diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
  struct sdm845_snd_data {
  	struct snd_soc_jack jack;
  	bool jack_setup;
-@@ -718,6 +723,69 @@
+@@ -718,6 +723,70 @@
  };
  MODULE_DEVICE_TABLE(of, sdm845_snd_device_id);
  
@@ -354,7 +414,7 @@ diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
 +{
 +	struct snd_soc_component *cpu, *codec;
 +	struct snd_soc_pcm_runtime *rtd;
-+	int ret = 0;
++	int err, ret = 0;
 +
 +	for_each_card_rtds(card, rtd) {
 +		if (snd_soc_rtd_to_cpu(rtd, 0)->id != SLIMBUS_2_RX ||
@@ -362,10 +422,11 @@ diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
 +			continue;
 +		cpu = snd_soc_rtd_to_cpu(rtd, 0)->component;
 +		codec = snd_soc_rtd_to_codec(rtd, 0)->component;
++		/* Each step may fail on its own; the codec must unmask its interrupt. */
 +		if (cpu->driver->resume)
 +			ret = cpu->driver->resume(cpu);
-+		if (!ret && codec->driver->resume)
-+			ret = codec->driver->resume(codec);
++		err = codec->driver->resume ? codec->driver->resume(codec) : 0;
++		ret = ret ?: err;
 +		break;
 +	}
 +
@@ -412,7 +473,7 @@ diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
  /* Quiesce SPX user PCMs before device PM, retaining every BE/DAPM route. */
  static int sdm845_spx_pm_prepare(struct device *dev)
  {
-@@ -739,11 +807,25 @@
+@@ -739,11 +808,25 @@
  		count++;
  	}
  	dev_info(dev, "SPX: early PCM-only suspend prepared %u frontends\n", count);

@@ -361,19 +361,21 @@ diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
 -	struct snd_soc_component *cpu, *codec;
 +	struct snd_soc_component *cpu, *codec, *routing;
  	struct snd_soc_pcm_runtime *rtd;
- 	int ret = 0;
+ 	int err, ret = 0;
  
-@@ -741,6 +743,9 @@
- 		codec = snd_soc_rtd_to_codec(rtd, 0)->component;
+@@ -742,6 +744,11 @@
+ 		/* Each step may fail on its own; the codec must unmask its interrupt. */
  		if (cpu->driver->resume)
  			ret = cpu->driver->resume(cpu);
 +		routing = snd_soc_rtdcom_lookup(rtd, SPX_ROUTING);
-+		if (!ret && routing && routing->driver->resume)
-+			ret = routing->driver->resume(routing);
- 		if (!ret && codec->driver->resume)
- 			ret = codec->driver->resume(codec);
++		if (routing && routing->driver->resume) {
++			err = routing->driver->resume(routing);
++			ret = ret ?: err;
++		}
+ 		err = codec->driver->resume ? codec->driver->resume(codec) : 0;
+ 		ret = ret ?: err;
  		break;
-@@ -751,7 +756,7 @@
+@@ -752,7 +759,7 @@
  
  static int sdm845_spx_speaker_sleep(struct snd_soc_card *card)
  {
@@ -382,7 +384,7 @@ diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
  	struct snd_soc_pcm_runtime *rtd;
  	int ret = 0;
  
-@@ -773,7 +778,10 @@
+@@ -774,7 +781,10 @@
  			continue;
  		cpu = snd_soc_rtd_to_cpu(rtd, 0)->component;
  		codec = snd_soc_rtd_to_codec(rtd, 0)->component;

@@ -1,0 +1,50 @@
+Subject: [PATCH] slimbus: qcom-ngd: retry a PIO transmit after contention
+
+On a Surface Pro X, codec reads failed with -EINVAL for 50 ms after a
+microphone close, once in 12 closes. The status was MSG_BUF_CONTE with
+RECFG_DONE: the transmit buffer was busy during a bus reconfiguration and
+the message was not sent. The codec's interrupt handler then left its
+status uncleared.
+
+Send element reads and writes again, for at most 120 ms.
+
+diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
+--- a/drivers/slimbus/qcom-ngd-ctrl.c
++++ b/drivers/slimbus/qcom-ngd-ctrl.c
+@@ -56,6 +56,7 @@
+ #define	NGD_IE_STAT		0xf0
+ #define	NGD_VE_STAT		0x100
+ #define SPX_PIO_TX_TOUT_US	50000
++#define SPX_PIO_TX_TRIES	20
+ #define DEF_NGD_INT_MASK (NGD_INT_TX_NACKED_2 | NGD_INT_MSG_BUF_CONTE | \
+ 				NGD_INT_MSG_TX_INVAL | NGD_INT_IE_VE_CHG | \
+ 				NGD_INT_DEV_ERR | NGD_INT_TX_MSG_SENT | \
+@@ -1068,6 +1069,10 @@
+ 					       NGD_INT_DEV_ERR |
+ 					       NGD_INT_MSG_BUF_CONTE),
+ 				       ngd + NGD_INT_CLR);
++			/* The buffer was busy: this message was not sent. */
++			if ((stat & (NGD_INT_MSG_TX_INVAL | NGD_INT_DEV_ERR |
++				     NGD_INT_MSG_BUF_CONTE)) == NGD_INT_MSG_BUF_CONTE)
++				return -EBUSY;
+ 			dev_err(ctrl->dev, "SPX: PIO TX error stat=0x%x\n",
+ 				stat);
+ 			return -EINVAL;
+@@ -1781,7 +1786,16 @@
+ 
+ 	mutex_lock(&ctrl->tx_lock);
+ 	if (spx_pio_mode) {
+-		ret = qcom_slim_ngd_pio_tx(ctrl, pbuf, txn->rl);
++		/* Element reads and writes only: repeating one is harmless. */
++		for (i = 0; i < SPX_PIO_TX_TRIES; i++) {
++			ret = qcom_slim_ngd_pio_tx(ctrl, pbuf, txn->rl);
++			if (ret != -EBUSY || txn->mt != SLIM_MSG_MT_CORE)
++				break;
++			usleep_range(5000, 6000);
++		}
++		if (i || ret == -EBUSY)
++			dev_warn(ctrl->dev, "SPX: PIO TX contention MC:0x%x retries=%d: %d\n",
++				 txn->mc, i, ret);
+ 		/*
+ 		 * The PIO FIFO has no DMA ring/backpressure. Keep one
+ 		 * outstanding TID transaction at a time; otherwise concurrent
