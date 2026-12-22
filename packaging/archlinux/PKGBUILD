@@ -6,7 +6,7 @@
 # The kernel CI archives _commit and builds this recipe on native Arch Linux ARM.
 pkgname=linux-spx-mainline
 _commit=20c34494e31b8cb410a65007c5b412d5a9c34e7b
-pkgver=7.3rc2.20261220
+pkgver=7.3rc2.20261222
 pkgrel=1
 pkgdesc='Surface Pro X mainline kernel, modules and DTB (verification build)'
 arch=('aarch64')
@@ -22,7 +22,7 @@ source=("linux-spx-${_commit:0:12}.tar.zst"
         '0005-spx-pcie-retention.patch'
         '0006-spx-bcm-sleep-debug.patch'
         '0007-spx-alc-sleep.patch'
-        '0008-spx-unused-clocks.patch'
+        '0008-spx-rpmh-tcs.patch'
         'fastrpc-sdsp-probe-quarantine.patch'
         'venus-decoder-fault-20261130-0001.patch'
         'venus-decoder-fault-20261130-0002.patch'
@@ -41,7 +41,7 @@ sha256sums=('SKIP'
             '840d92bdf24c16b8d9a2356c5892335bd1c000f844041117d180d957368fc697'
             'e56b998240c2eb55ff46a912eae56d54a55f85dbe221ecbc4b812d7d045fce44'
             'e73e565d0c1af6d2896924e972021fbf6a45183af2342ea809f4946ded0d4689'
-            'd9bbe67e00c7cbbd26bd897fa10f161706a1a7aba614f8be9065be214573fc80'
+            '1e331d5ef02902c0cdcd6fd95914e2e23f3b071ab0a2cd6e8bd4fd6e36d3a809'
             '3bcb77f2cfaed723b26e1880e3723559ccd4e0bd58e34b290c4360ed441a9941'
             '973cb3c6a212dbe02bc00354824465b4260863905279d54f32e36b5a17be8960'
             'ce1e1aa5e680449685a509da3774a5de68f8c6ff8c60a1aeaca9131dd09af379'
@@ -51,7 +51,7 @@ sha256sums=('SKIP'
             'd7d07bc59aa842136a744ba9dafdf41c3263781dc763debf989ff05614ec4e68'
             '3d6c57e0730c19c91e74cd47c3994b617d041b03a2bc3cba4e8dfa4af9655122'
             '65e1ef2b36652d522ba4a741c2aa7f3a833f78fa2df3ce0c739d06a0f30f1345'
-            '35005ce5a583078a9098d154678035e6363d9655e03faf1d328130ed20ac6079')
+            '00d657621d9efbccf02e2c4b6e29f4d15e11a1862509af1a1a74ba0ebca5f809')
 
 prepare() {
   local file key
@@ -108,6 +108,8 @@ check() {
   [[ $(fdtget -t s "$dtb" "$node" status) == disabled ]] || return 1
   node=$(fdtget -t s "$dtb" /__symbols__ gpu_opp_table) || return 1
   [[ $(fdtget -t u "$dtb" "$node/opp-514000000" opp-peak-kBps) == 7216000 ]] || return 1
+  # All eight APPS TCSes; with fewer, the SoC never sleeps.
+  [[ $(fdtget -t u "$dtb" /soc@0/rsc@18200000 qcom,tcs-config) == '2 2 0 3 1 3 3 0' ]] || return 1
   for node in /thermal-zones/cluster{0,1}-thermal/trips/cluster-passive; do
     [[ $(fdtget -t u "$dtb" "$node" temperature) == 75000 ]] || return 1
   done
