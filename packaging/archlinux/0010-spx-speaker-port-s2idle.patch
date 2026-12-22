@@ -1,0 +1,276 @@
+Subject: [PATCH] ASoC: qcom: opt in to stopping the SPX speaker port in s2idle
+
+The speaker AFE port of a Surface Pro X is started once and never
+stopped. With that port started, the ADSP did not sleep at all in s2idle
+and AOSD, CXSD and DDR stayed at zero, even with the NGD power vote
+released.
+
+The stop was avoided because playback froze the platform early in bring-
+up. That freeze also happened with the stop disabled, and was then
+traced to a wrong SMMU stream ID. Closing the microphone has sent the
+same stop to another port ever since, and the port restarted on the next
+open.
+
+With spx_s2idle_port_stop=1, disconnect the retained SLIMbus stream and
+stop the port once every PCM is suspended. Start and connect them again
+after all devices have resumed. This is the order of a normal close and
+open. The DSP session stays open. It is off by default.
+
+diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
+--- a/sound/soc/codecs/wcd934x.c
++++ b/sound/soc/codecs/wcd934x.c
+@@ -497,6 +497,7 @@
+ 	struct slim_stream_config sconfig;
+ 	struct slim_stream_runtime *sruntime;
+ 	bool spx_stream_started;
++	bool spx_stream_asleep;
+ };
+ 
+ /*
+@@ -6005,6 +6006,63 @@
+ 	return ret;
+ }
+ 
++/*
++ * Surface Pro X: disconnect the retained speaker stream before the SLIMbus
++ * controller loses power, and connect it again afterwards. Only the machine
++ * driver calls these, around s2idle, with every PCM already suspended.
++ */
++static int wcd934x_spx_suspend(struct snd_soc_component *component)
++{
++	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
++	struct wcd_slim_codec_dai_data *dai_data = &wcd->dai[AIF1_PB];
++	int ret;
++
++	dai_data->spx_stream_asleep = false;
++	if (!spx_persist_stream || !dai_data->spx_stream_started ||
++	    !of_machine_is_compatible("microsoft,surface-pro-x"))
++		return 0;
++
++	ret = slim_stream_disable(dai_data->sruntime);
++	if (!ret)
++		ret = slim_stream_unprepare(dai_data->sruntime);
++	if (ret) {
++		dev_err(wcd->dev, "SPX: speaker stream disconnect failed: %d\n", ret);
++		return ret;
++	}
++	dai_data->spx_stream_started = false;
++	dai_data->spx_stream_asleep = true;
++	dev_info(wcd->dev, "SPX: speaker stream disconnected for s2idle\n");
++
++	return 0;
++}
++
++static int wcd934x_spx_resume(struct snd_soc_component *component)
++{
++	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
++	struct wcd_slim_codec_dai_data *dai_data = &wcd->dai[AIF1_PB];
++	int ret;
++
++	if (!dai_data->spx_stream_asleep)
++		return 0;
++
++	/* The next start trigger retries a failure. */
++	dai_data->spx_stream_asleep = false;
++	ret = slim_stream_prepare(dai_data->sruntime, &dai_data->sconfig);
++	if (!ret) {
++		ret = slim_stream_enable(dai_data->sruntime);
++		if (ret)
++			slim_stream_unprepare(dai_data->sruntime);
++	}
++	if (ret) {
++		dev_err(wcd->dev, "SPX: speaker stream reconnect failed: %d\n", ret);
++		return ret;
++	}
++	dai_data->spx_stream_started = true;
++	dev_info(wcd->dev, "SPX: speaker stream reconnected after s2idle\n");
++
++	return 0;
++}
++
+ static const struct snd_soc_component_driver wcd934x_component_drv = {
+ 	.probe = wcd934x_comp_probe,
+ 	.remove = wcd934x_comp_remove,
+@@ -6016,6 +6074,8 @@
+ 	.dapm_routes = wcd934x_audio_map,
+ 	.num_dapm_routes = ARRAY_SIZE(wcd934x_audio_map),
+ 	.set_jack = wcd934x_codec_set_jack,
++	.suspend = wcd934x_spx_suspend,
++	.resume = wcd934x_spx_resume,
+ 	.endianness = 1,
+ };
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -32,6 +32,7 @@
+ 	struct q6afe_port *port[AFE_PORT_MAX];
+ 	struct q6afe_port_config port_config[AFE_PORT_MAX];
+ 	bool is_port_started[AFE_PORT_MAX];
++	bool spx_port_asleep;
+ 	struct q6afe_dai_priv_data priv[AFE_PORT_MAX];
+ };
+ 
+@@ -1092,6 +1093,52 @@
+ 		0, SND_SOC_NOPM, 0, 0),
+ };
+ 
++/*
++ * Surface Pro X: a started speaker port keeps the ADSP awake. Only the machine
++ * driver calls these, around s2idle, with every PCM already suspended.
++ */
++static int q6afe_dai_spx_suspend(struct snd_soc_component *component)
++{
++	struct q6afe_dai_data *dai_data = dev_get_drvdata(component->dev);
++	int ret;
++
++	if (!of_machine_is_compatible("microsoft,surface-pro-x") ||
++	    !dai_data->is_port_started[SLIMBUS_2_RX])
++		return 0;
++
++	ret = q6afe_port_stop(dai_data->port[SLIMBUS_2_RX]);
++	if (ret) {
++		dev_err(component->dev, "SPX: speaker port stop failed: %d\n", ret);
++		return ret;
++	}
++	dai_data->is_port_started[SLIMBUS_2_RX] = false;
++	dai_data->spx_port_asleep = true;
++	dev_info(component->dev, "SPX: speaker port stopped for s2idle\n");
++
++	return 0;
++}
++
++static int q6afe_dai_spx_resume(struct snd_soc_component *component)
++{
++	struct q6afe_dai_data *dai_data = dev_get_drvdata(component->dev);
++	int ret;
++
++	if (!dai_data->spx_port_asleep)
++		return 0;
++
++	/* The port keeps its configuration. The next prepare retries a failure. */
++	dai_data->spx_port_asleep = false;
++	ret = q6afe_port_start(dai_data->port[SLIMBUS_2_RX]);
++	if (ret) {
++		dev_err(component->dev, "SPX: speaker port restart failed: %d\n", ret);
++		return ret;
++	}
++	dai_data->is_port_started[SLIMBUS_2_RX] = true;
++	dev_info(component->dev, "SPX: speaker port restarted after s2idle\n");
++
++	return 0;
++}
++
+ static const struct snd_soc_component_driver q6afe_dai_component = {
+ 	.name		= "q6afe-dai-component",
+ 	.dapm_widgets = q6afe_dai_widgets,
+@@ -1099,7 +1146,8 @@
+ 	.dapm_routes = q6afe_dapm_routes,
+ 	.num_dapm_routes = ARRAY_SIZE(q6afe_dapm_routes),
+ 	.of_xlate_dai_name = q6dsp_audio_ports_of_xlate_dai_name,
+-
++	.suspend	= q6afe_dai_spx_suspend,
++	.resume		= q6afe_dai_spx_resume,
+ };
+ 
+ static void of_q6afe_parse_dai_data(struct device *dev,
+diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -45,6 +45,11 @@
+ MODULE_PARM_DESC(spx_slimbus_rx,
+ 		 "Surface Pro X speaker SLIMbus RX backend (0 or 2)");
+ 
++static bool spx_s2idle_port_stop;
++module_param(spx_s2idle_port_stop, bool, 0444);
++MODULE_PARM_DESC(spx_s2idle_port_stop,
++		 "Surface Pro X: stop the speaker AFE port and SLIMbus stream in s2idle");
++
+ struct sdm845_snd_data {
+ 	struct snd_soc_jack jack;
+ 	bool jack_setup;
+@@ -718,6 +723,57 @@
+ };
+ MODULE_DEVICE_TABLE(of, sdm845_snd_device_id);
+ 
++/*
++ * Same order as a normal PCM close and open: disconnect SLIMbus, then stop the
++ * port; start the port, then connect SLIMbus. The DSP session stays paused.
++ */
++static int sdm845_spx_speaker_wake(struct snd_soc_card *card)
++{
++	struct snd_soc_component *cpu, *codec;
++	struct snd_soc_pcm_runtime *rtd;
++	int ret = 0;
++
++	for_each_card_rtds(card, rtd) {
++		if (snd_soc_rtd_to_cpu(rtd, 0)->id != SLIMBUS_2_RX ||
++		    !rtd->dai_link->no_pcm)
++			continue;
++		cpu = snd_soc_rtd_to_cpu(rtd, 0)->component;
++		codec = snd_soc_rtd_to_codec(rtd, 0)->component;
++		if (cpu->driver->resume)
++			ret = cpu->driver->resume(cpu);
++		if (!ret && codec->driver->resume)
++			ret = codec->driver->resume(codec);
++		break;
++	}
++
++	return ret;
++}
++
++static int sdm845_spx_speaker_sleep(struct snd_soc_card *card)
++{
++	struct snd_soc_component *cpu, *codec;
++	struct snd_soc_pcm_runtime *rtd;
++	int ret = 0;
++
++	for_each_card_rtds(card, rtd) {
++		if (snd_soc_rtd_to_cpu(rtd, 0)->id != SLIMBUS_2_RX ||
++		    !rtd->dai_link->no_pcm)
++			continue;
++		cpu = snd_soc_rtd_to_cpu(rtd, 0)->component;
++		codec = snd_soc_rtd_to_codec(rtd, 0)->component;
++		if (codec->driver->suspend)
++			ret = codec->driver->suspend(codec);
++		if (!ret && cpu->driver->suspend)
++			ret = cpu->driver->suspend(cpu);
++		break;
++	}
++	/* The PM core does not call .complete() after a failed .prepare(). */
++	if (ret)
++		sdm845_spx_speaker_wake(card);
++
++	return ret;
++}
++
+ /* Quiesce SPX user PCMs before device PM, retaining every BE/DAPM route. */
+ static int sdm845_spx_pm_prepare(struct device *dev)
+ {
+@@ -739,11 +795,25 @@
+ 		count++;
+ 	}
+ 	dev_info(dev, "SPX: early PCM-only suspend prepared %u frontends\n", count);
+-	return 0;
++	return spx_s2idle_port_stop ? sdm845_spx_speaker_sleep(card) : 0;
++}
++
++/* Every device has resumed and user space is still frozen. */
++static void sdm845_spx_pm_complete(struct device *dev)
++{
++	struct snd_soc_card *card = dev_get_drvdata(dev);
++
++	if (!spx_s2idle_port_stop ||
++	    !of_machine_is_compatible("microsoft,surface-pro-x") || !card ||
++	    !snd_soc_card_is_instantiated(card))
++		return;
++
++	sdm845_spx_speaker_wake(card);
+ }
+ 
+ static const struct dev_pm_ops sdm845_spx_pm_ops = {
+ 	.prepare = sdm845_spx_pm_prepare,
++	.complete = sdm845_spx_pm_complete,
+ };
+ 
+ static struct platform_driver sdm845_snd_driver = {
