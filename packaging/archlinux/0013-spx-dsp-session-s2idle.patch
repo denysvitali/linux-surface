@@ -1,0 +1,396 @@
+Subject: [PATCH] ASoC: qcom: opt in to releasing the SPX DSP in s2idle
+
+With the speaker port stopped and its SLIMbus channels removed, the bus lost
+power in s2idle but the ADSP still did not sleep. The ASM session was only
+paused and its COPP stayed open. A closed PCM is not even paused.
+
+Add two switches for the s2idle path of spx_s2idle_port_stop:
+
+- spx_s2idle_session in q6asm-dai: 1 also pauses the sessions of closed PCMs,
+  2 also sends ASM_SESSION_CMD_SUSPEND, which releases a paused session's
+  resources without closing it. The next RUN resumes it.
+- spx_s2idle_close_copp in q6routing: close every COPP and, on wake, open it
+  again and map its session to it. Qualcomm's driver does the same with an
+  open session on each device switch. A closed PCM's route waits for the
+  next open.
+
+A refused command aborts the sleep. Both are off by default and can be
+changed at runtime to compare them in one boot.
+
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -115,6 +115,7 @@
+ 	bool spx_pm_transition;
+ 	bool spx_run_pending;
+ 	bool spx_pause_pending;
++	bool spx_dsp_suspended;
+ 	unsigned int spx_pending_writes;
+ 	unsigned int spx_deferred_reads;
+ 	bool spx_deferred_elapsed;
+@@ -139,6 +140,8 @@
+ 	 */
+ 	struct audio_client *parked[2][16];
+ 	struct spx_pcm_contract parked_pcm_contract[2][16];
++	/* spx_s2idle_session level already reached, until the client is reused. */
++	u8 parked_level[2][16];
+ };
+ 
+ static int spx_period_adjust_ms;
+@@ -173,6 +176,11 @@
+ MODULE_PARM_DESC(spx_keep_asm,
+ 		 "SPX: park and reuse the ASM audio client across PCM closes");
+ 
++static int spx_s2idle_session;
++module_param(spx_s2idle_session, int, 0644);
++MODULE_PARM_DESC(spx_s2idle_session,
++		 "SPX: DSP sessions in s2idle, with spx_s2idle_port_stop (0: pause open streams, 1: also pause parked ones, 2: also suspend all)");
++
+ /*
+  * SPX (2026-06-22): the address the ADSP is told to map = buf->addr | (sid<<32).
+  * RE of the Windows codec mgr (qcadcm8180.sys ADCM\SMMU\POIPU_V1) shows the ADSP
+@@ -896,6 +904,7 @@
+ 			ret = prtd->spx_pm_error;
+ 			break;
+ 		}
++		prtd->spx_dsp_suspended = false;
+ 		/* Latch before submission: even a failed RUN must forbid reprepare. */
+ 		prtd->spx_run_issued = true;
+ 		prtd->spx_run_pending = true;
+@@ -1006,6 +1015,7 @@
+ 	    pdata->parked[substream->stream][stream_id]) {
+ 		prtd->audio_client = pdata->parked[substream->stream][stream_id];
+ 		pdata->parked[substream->stream][stream_id] = NULL;
++		pdata->parked_level[substream->stream][stream_id] = 0;
+ 		prtd->client_reused = true;
+ 		prtd->pcm_contract =
+ 			pdata->parked_pcm_contract[substream->stream][stream_id];
+@@ -1940,16 +1950,52 @@
+ };
+ 
+ /*
++ * Surface Pro X: a closed PCM keeps its DSP session, which only got an end of
++ * stream. Nothing else uses a parked client, and its next RUN resumes it.
++ */
++static int q6asm_dai_spx_park(struct q6asm_dai_data *pdata, int level)
++{
++	int stream, i, ret, count = 0;
++	struct audio_client *ac;
++	u8 *reached;
++
++	for (stream = 0; stream < ARRAY_SIZE(pdata->parked); stream++) {
++		for (i = 0; i < ARRAY_SIZE(pdata->parked[0]); i++) {
++			ac = pdata->parked[stream][i];
++			reached = &pdata->parked_level[stream][i];
++			if (!ac || *reached >= level)
++				continue;
++			if (!*reached) {
++				ret = q6asm_cmd(ac, 1, CMD_PAUSE);
++				if (ret < 0)
++					return ret;
++				*reached = 1;
++			}
++			if (level > 1) {
++				ret = q6asm_cmd(ac, 1, CMD_SUSPEND);
++				if (ret < 0)
++					return ret;
++				*reached = 2;
++			}
++			count++;
++		}
++	}
++
++	return count;
++}
++
++/*
+  * Surface Pro X: the suspend trigger cannot sleep, so it only sends the pause.
+  * The machine driver calls this in s2idle before it stops the speaker port.
+  * User space is frozen: no PCM can open or close meanwhile.
+  */
+ static int q6asm_dai_spx_suspend(struct snd_soc_component *component)
+ {
++	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
++	int stream, ret, parked, suspended = 0, level = READ_ONCE(spx_s2idle_session);
+ 	struct snd_pcm_substream *substream;
+ 	struct snd_soc_pcm_runtime *rtd;
+ 	struct q6asm_dai_rtd *prtd;
+-	int stream;
+ 
+ 	for_each_card_rtds(component->card, rtd) {
+ 		if (!rtd->dai_link->dynamic || !rtd->pcm)
+@@ -1969,10 +2015,33 @@
+ 			}
+ 			if (READ_ONCE(prtd->spx_pm_error))
+ 				return prtd->spx_pm_error;
++			if (level < 2 || prtd->state != Q6ASM_STREAM_PAUSED ||
++			    prtd->spx_dsp_suspended)
++				continue;
++			ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_SUSPEND);
++			if (ret < 0)
++				goto err;
++			prtd->spx_dsp_suspended = true;
++			suspended++;
+ 		}
+ 	}
++	if (level < 1)
++		return 0;
++
++	parked = q6asm_dai_spx_park(pdata, level);
++	if (parked < 0) {
++		ret = parked;
++		goto err;
++	}
++	dev_info(component->dev, "SPX: DSP sessions for s2idle level=%d open=%d parked=%d\n",
++		 level, suspended, parked);
+ 
+ 	return 0;
++
++err:
++	dev_err(component->dev, "SPX: DSP session suspend failed: %d\n", ret);
++
++	return ret;
+ }
+ 
+ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
+diff --git a/sound/soc/qcom/qdsp6/q6routing.c b/sound/soc/qcom/qdsp6/q6routing.c
+--- a/sound/soc/qcom/qdsp6/q6routing.c
++++ b/sound/soc/qcom/qdsp6/q6routing.c
+@@ -31,6 +31,11 @@
+ MODULE_PARM_DESC(spx_keep_copp,
+ 		 "SPX: preserve the live COPP/matrix route across PCM closes");
+ 
++static bool spx_s2idle_close_copp;
++module_param(spx_s2idle_close_copp, bool, 0644);
++MODULE_PARM_DESC(spx_s2idle_close_copp,
++		 "SPX: close every COPP in s2idle, with spx_s2idle_port_stop, and reopen it afterwards");
++
+ #define Q6ROUTING_RX_MIXERS(id)						\
+ 	SOC_SINGLE_EXT("MultiMedia1", id,				\
+ 	MSM_FRONTEND_DAI_MULTIMEDIA1, 1, 0, msm_routing_get_audio_mixer,\
+@@ -383,6 +388,7 @@
+ 	int numcopps;
+ 	int fedai_id;
+ 	unsigned long copp_map;
++	bool spx_copp_asleep;
+ 	struct q6copp *copps[MAX_COPPS_PER_PORT];
+ 	struct spx_capture_route capture_route;
+ };
+@@ -415,6 +421,42 @@
+ module_param(spx_rx_app_type, uint, 0644);
+ MODULE_PARM_DESC(spx_rx_app_type, "SPX: ADM app_type for playback COPP");
+ 
++/*
++ * Surface Pro X: open the COPP closed for s2idle again and map its retained ASM
++ * session to it. Every stream here has one port, so one COPP, in legacy mode.
++ */
++static int q6routing_spx_reopen(struct msm_routing_data *data, int index)
++{
++	struct session_data *session = &data->sessions[index];
++	struct route_payload payload = { .num_copps = 1, .session_id = index + 1 };
++	int topology = NULL_COPP_TOPOLOGY;
++	struct q6copp *copp;
++	int idx, ret;
++
++	if (session->path_type == ADM_PATH_PLAYBACK && spx_rx_topology)
++		topology = spx_rx_topology;
++	copp = q6adm_open(data->dev, session->port_id, session->path_type,
++			  session->sample_rate, session->channels, topology,
++			  LEGACY_PCM_MODE, session->bits_per_sample,
++			  session->app_type, session->acdb_id);
++	if (IS_ERR_OR_NULL(copp))
++		return copp ? PTR_ERR(copp) : -EINVAL;
++
++	idx = q6adm_get_copp_id(copp);
++	payload.port_id[0] = session->port_id;
++	payload.copp_idx[0] = idx;
++	ret = q6adm_matrix_map(data->dev, session->path_type, payload, LEGACY_PCM_MODE);
++	if (ret < 0) {
++		q6adm_close(data->dev, copp);
++		return ret;
++	}
++	session->copps[idx] = copp;
++	set_bit(idx, &session->copp_map);
++	session->spx_copp_asleep = false;
++
++	return 0;
++}
++
+ /**
+  * q6routing_stream_open() - Register a new stream for route setup
+  *
+@@ -467,7 +509,8 @@
+ 	 */
+ 	if (cached->asm_retained || (capture_session && asm_reused)) {
+ 		if (!spx_keep_copp || !capture_candidate || !asm_reused ||
+-		    !cached->valid || !cached->asm_retained || !session->copp_map ||
++		    !cached->valid || !cached->asm_retained ||
++		    (!session->copp_map && !session->spx_copp_asleep) ||
+ 		    cached->fedai_id != fedai_id || cached->stream_id != stream_id ||
+ 		    cached->port_id != session->port_id ||
+ 		    cached->path_type != pdata->path_type ||
+@@ -480,6 +523,14 @@
+ 			ret = -EINVAL;
+ 			goto unlock;
+ 		}
++		if (session->spx_copp_asleep) {
++			ret = q6routing_spx_reopen(routing_data, stream_id - 1);
++			if (ret) {
++				dev_err(routing_data->dev,
++					"SPX: DSP route reopen failed: %d\n", ret);
++				goto unlock;
++			}
++		}
+ 		session->fedai_id = fedai_id;
+ 		dev_info(routing_data->dev,
+ 			 "SPX: reusing retained capture COPP/matrix session %d port %d\n",
+@@ -533,6 +584,7 @@
+ 	}
+ 
+ 	copp_idx = q6adm_get_copp_id(copp);
++	session->spx_copp_asleep = false;
+ 	set_bit(copp_idx, &session->copp_map);
+ 	session->copps[copp_idx] = copp;
+ 
+@@ -625,7 +677,8 @@
+ 	if (session->capture_route.asm_retained ||
+ 	    (spx_keep_copp && asm_parked &&
+ 	     stream_type == SNDRV_PCM_STREAM_CAPTURE &&
+-	     session->capture_route.valid && session->copp_map)) {
++	     session->capture_route.valid &&
++	     (session->copp_map || session->spx_copp_asleep))) {
+ 		/* Never free a route still owned by a parked capture ASM. */
+ 		if (!asm_parked)
+ 			dev_err(routing_data->dev,
+@@ -1372,6 +1425,69 @@
+ 	return 0;
+ }
+ 
++/*
++ * Surface Pro X: Only the machine driver calls these, around s2idle, with every
++ * PCM already suspended. The ASM sessions stay open.
++ */
++static int q6routing_spx_suspend(struct snd_soc_component *component)
++{
++	struct msm_routing_data *data = dev_get_drvdata(component->dev);
++	struct session_data *session;
++	int i, idx, err, ret = 0, count = 0;
++
++	if (!READ_ONCE(spx_s2idle_close_copp) ||
++	    !of_machine_is_compatible("microsoft,surface-pro-x"))
++		return 0;
++
++	mutex_lock(&data->lock);
++	for (i = 0; i < MAX_SESSIONS; i++) {
++		session = &data->sessions[i];
++		if (!session->copp_map)
++			continue;
++		for_each_set_bit(idx, &session->copp_map, MAX_COPPS_PER_PORT) {
++			err = q6adm_close(data->dev, session->copps[idx]);
++			session->copps[idx] = NULL;
++			if (err)
++				ret = err;
++		}
++		session->copp_map = 0;
++		session->spx_copp_asleep = true;
++		count++;
++	}
++	mutex_unlock(&data->lock);
++	if (ret)
++		dev_err(component->dev, "SPX: DSP route close failed: %d\n", ret);
++	else
++		dev_info(component->dev, "SPX: closed %d DSP routes for s2idle\n", count);
++
++	return ret;
++}
++
++/* The next open reopens the route of a parked session. */
++static int q6routing_spx_resume(struct snd_soc_component *component)
++{
++	struct msm_routing_data *data = dev_get_drvdata(component->dev);
++	int i, err, ret = 0, count = 0;
++
++	mutex_lock(&data->lock);
++	for (i = 0; i < MAX_SESSIONS; i++) {
++		if (!data->sessions[i].spx_copp_asleep || data->sessions[i].fedai_id < 0)
++			continue;
++		err = q6routing_spx_reopen(data, i);
++		if (err)
++			ret = err;
++		else
++			count++;
++	}
++	mutex_unlock(&data->lock);
++	if (ret)
++		dev_err(component->dev, "SPX: DSP route reopen failed: %d\n", ret);
++	else if (count)
++		dev_info(component->dev, "SPX: reopened %d DSP routes after s2idle\n", count);
++
++	return ret;
++}
++
+ static unsigned int q6routing_reg_read(struct snd_soc_component *component,
+ 				       unsigned int reg)
+ {
+@@ -1390,6 +1506,8 @@
+ 	.probe = msm_routing_probe,
+ 	.name = DRV_NAME,
+ 	.hw_params = routing_hw_params,
++	.suspend = q6routing_spx_suspend,
++	.resume = q6routing_spx_resume,
+ 	.dapm_widgets = msm_qdsp6_widgets,
+ 	.num_dapm_widgets = ARRAY_SIZE(msm_qdsp6_widgets),
+ 	.dapm_routes = intercon,
+diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -723,13 +723,15 @@
+ };
+ MODULE_DEVICE_TABLE(of, sdm845_snd_device_id);
+ 
++#define SPX_ROUTING	"q6routing-component"
++
+ /*
+- * Same order as a normal PCM close and open: disconnect SLIMbus, then stop the
+- * port; start the port, then connect SLIMbus. The DSP session stays paused.
++ * Same order as a normal PCM close and open: close the DSP route, disconnect
++ * SLIMbus, then stop the port; and the reverse. The DSP session stays open.
+  */
+ static int sdm845_spx_speaker_wake(struct snd_soc_card *card)
+ {
+-	struct snd_soc_component *cpu, *codec;
++	struct snd_soc_component *cpu, *codec, *routing;
+ 	struct snd_soc_pcm_runtime *rtd;
+ 	int ret = 0;
+ 
+@@ -741,6 +743,9 @@
+ 		codec = snd_soc_rtd_to_codec(rtd, 0)->component;
+ 		if (cpu->driver->resume)
+ 			ret = cpu->driver->resume(cpu);
++		routing = snd_soc_rtdcom_lookup(rtd, SPX_ROUTING);
++		if (!ret && routing && routing->driver->resume)
++			ret = routing->driver->resume(routing);
+ 		if (!ret && codec->driver->resume)
+ 			ret = codec->driver->resume(codec);
+ 		break;
+@@ -751,7 +756,7 @@
+ 
+ static int sdm845_spx_speaker_sleep(struct snd_soc_card *card)
+ {
+-	struct snd_soc_component *cpu, *codec;
++	struct snd_soc_component *cpu, *codec, *routing;
+ 	struct snd_soc_pcm_runtime *rtd;
+ 	int ret = 0;
+ 
+@@ -773,7 +778,10 @@
+ 			continue;
+ 		cpu = snd_soc_rtd_to_cpu(rtd, 0)->component;
+ 		codec = snd_soc_rtd_to_codec(rtd, 0)->component;
+-		if (codec->driver->suspend)
++		routing = snd_soc_rtdcom_lookup(rtd, SPX_ROUTING);
++		if (routing && routing->driver->suspend)
++			ret = routing->driver->suspend(routing);
++		if (!ret && codec->driver->suspend)
+ 			ret = codec->driver->suspend(codec);
+ 		if (!ret && cpu->driver->suspend)
+ 			ret = cpu->driver->suspend(cpu);

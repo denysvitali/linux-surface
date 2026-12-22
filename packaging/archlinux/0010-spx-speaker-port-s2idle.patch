@@ -5,8 +5,8 @@ stopped. With that port started, the ADSP did not sleep at all in s2idle
 and AOSD, CXSD and DDR stayed at zero, even with the NGD power vote
 released.
 
-The stop was avoided because playback froze the platform early in
-bring-up. That freeze also happened with the stop disabled, and was then
+The stop was avoided because playback froze the platform early in bring-
+up. That freeze also happened with the stop disabled, and was then
 traced to a wrong SMMU stream ID. Closing the microphone has sent the
 same stop to another port ever since, and the port restarted on the next
 open.
@@ -15,7 +15,9 @@ With spx_s2idle_port_stop=1, disconnect the retained SLIMbus stream and
 stop the port once the DSP has confirmed the pause of every PCM. Start
 and connect them again after all devices have resumed. This is the order
 of a normal close and open. The codec's port interrupt stays masked
-meanwhile. The DSP session stays open. It is off by default.
+meanwhile, and its port setup is written again, because the interface
+device forgets it when the bus loses power. The DSP session stays open.
+It is off by default.
 
 diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 --- a/sound/soc/codecs/wcd934x.c
@@ -36,7 +38,7 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
  	bool mbhc_started;
  	struct mutex micb_lock;
  	u32 micb_ref[WCD934X_MAX_MICBIAS];
-@@ -6005,6 +6007,70 @@
+@@ -6005,6 +6007,101 @@
  	return ret;
  }
  
@@ -75,6 +77,35 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 +	return 0;
 +}
 +
++/* The interface device forgets its ports when the bus loses power. */
++static int wcd934x_spx_restore_ports(struct snd_soc_component *component,
++				     struct wcd_slim_codec_dai_data *dai_data)
++{
++	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
++	struct wcd934x_slim_ch *ch;
++	u16 payload = 0;
++	int ret;
++
++	list_for_each_entry(ch, &dai_data->slim_ch_list, list)
++		payload |= BIT(ch->shift);
++	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
++		ret = regmap_write(wcd->if_regmap,
++				   WCD934X_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port),
++				   payload);
++		if (!ret)
++			ret = regmap_write(wcd->if_regmap,
++					   WCD934X_SLIM_PGD_RX_PORT_CFG(ch->port),
++					   spx_pgd_rx_port_cfg >= 0 ?
++					   spx_pgd_rx_port_cfg :
++					   WCD934X_SLIM_WATER_MARK_VAL);
++		if (ret)
++			return ret;
++	}
++	wcd934x_codec_enable_int_port(dai_data, component);
++
++	return 0;
++}
++
 +static int wcd934x_spx_resume(struct snd_soc_component *component)
 +{
 +	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
@@ -86,7 +117,9 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
 +
 +	/* The next start trigger retries a failure. */
 +	dai_data->spx_stream_asleep = false;
-+	ret = slim_stream_prepare(dai_data->sruntime, &dai_data->sconfig);
++	ret = wcd934x_spx_restore_ports(component, dai_data);
++	if (!ret)
++		ret = slim_stream_prepare(dai_data->sruntime, &dai_data->sconfig);
 +	if (!ret) {
 +		ret = slim_stream_enable(dai_data->sruntime);
 +		if (ret)
@@ -107,7 +140,7 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
  static const struct snd_soc_component_driver wcd934x_component_drv = {
  	.probe = wcd934x_comp_probe,
  	.remove = wcd934x_comp_remove,
-@@ -6016,6 +6082,8 @@
+@@ -6016,6 +6113,8 @@
  	.dapm_routes = wcd934x_audio_map,
  	.num_dapm_routes = ARRAY_SIZE(wcd934x_audio_map),
  	.set_jack = wcd934x_codec_set_jack,
@@ -116,7 +149,7 @@ diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
  	.endianness = 1,
  };
  
-@@ -6128,6 +6196,7 @@
+@@ -6128,6 +6227,7 @@
  						"slim", wcd);
  		if (ret)
  			return dev_err_probe(dev, ret, "Failed to request slimbus irq\n");

@@ -1,18 +1,18 @@
 Subject: [PATCH] slimbus: qcom-ngd: opt in to removing a stream's channels
 
 Enabling a stream sends DEF_ACT_CHAN to the bus manager on the ADSP. On
-disable, the core only sends the standard reconfiguration messages, which
-this driver drops because the manager does not take them. The channels
-thus stay scheduled for as long as the ADSP runs.
+disable, the core only sends the standard reconfiguration messages,
+which this driver drops because the manager does not take them. The
+channels thus stay scheduled for as long as the ADSP runs.
 
-On a Surface Pro X, the ADSP kept the bus powered through s2idle and never
-slept, even with the AFE port stopped, the port disconnected and the NGD
-power vote released. Without any stream since boot, it slept.
+On a Surface Pro X, the ADSP kept the bus powered through s2idle and
+never slept, even with the AFE port stopped, the port disconnected and
+the NGD power vote released. Without any stream since boot, it slept.
 
 With spx_remove_channels=1, send the CHAN_CTRL remove request and
 RECONFIG_NOW, as Qualcomm's own driver does, and report a failure to the
-caller. No other controller implements disable_stream. It is off by
-default.
+caller. Only log the acknowledged status until its meaning is confirmed.
+No other controller implements disable_stream. It is off by default.
 
 diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
 --- a/drivers/slimbus/qcom-ngd-ctrl.c
@@ -37,7 +37,7 @@ diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
  static bool spx_pio_mode;
  module_param(spx_pio_mode, bool, 0644);
  MODULE_PARM_DESC(spx_pio_mode,
-@@ -1926,6 +1932,66 @@
+@@ -1926,6 +1932,71 @@
  	return coef;
  }
  
@@ -52,9 +52,10 @@ diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
 +	struct slim_controller *ctrl = sdev->ctrl;
 +	struct slim_val_inf msg = {0};
 +	u8 wbuf[SLIM_MSGQ_BUF_LEN];
-+	u8 rbuf[SLIM_MSGQ_BUF_LEN];
++	u8 rbuf[SLIM_MSGQ_BUF_LEN] = {0};
 +	struct slim_msg_txn txn = {0,};
 +	int i, ret;
++	u8 ack;
 +
 +	if (rt->num_ports > SLIM_MSGQ_BUF_LEN - 6)
 +		return -EINVAL;
@@ -80,6 +81,8 @@ diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
 +	if (ret)
 +		goto err;
 +
++	ack = rbuf[0];
++	rbuf[0] = 0;
 +	ret = slim_alloc_txn_tid(ctrl, &txn);
 +	if (ret)
 +		return ret;
@@ -91,7 +94,9 @@ diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
 +	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 +	if (ret)
 +		goto err;
-+	dev_info(&sdev->dev, "SPX: removed %d SLIMbus channels\n", rt->num_ports);
++	/* Bit 5 reports success in Qualcomm's own driver. */
++	dev_info(&sdev->dev, "SPX: removed %d SLIMbus channels ack=0x%02x/0x%02x\n",
++		 rt->num_ports, ack, rbuf[0]);
 +
 +	return 0;
 +err:
@@ -104,7 +109,7 @@ diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
  static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
  {
  	struct slim_device *sdev = rt->dev;
-@@ -3215,6 +3281,8 @@
+@@ -3215,6 +3286,8 @@
  	ctrl->ctrl.clkgear = SLIM_MAX_CLK_GEAR;
  	ctrl->ctrl.get_laddr = qcom_slim_ngd_get_laddr;
  	ctrl->ctrl.enable_stream = qcom_slim_ngd_enable_stream;

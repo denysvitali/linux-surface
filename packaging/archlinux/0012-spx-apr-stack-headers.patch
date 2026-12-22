@@ -1,0 +1,83 @@
+Subject: [PATCH] ASoC: qcom: qdsp6: clear APR commands built on the stack
+
+apr_send_pkt() keeps a nonzero source service, which the Surface Pro X
+speaker route needs. The COPP close and three core queries are built on the
+stack and never set it, so the DSP can answer to an unrelated service. The
+answer is dropped as "Wrong APR header" and the COPP close times out.
+
+Clear the packets, as already done for the ASM commands, and return the
+result of a COPP close to its caller.
+
+diff --git a/sound/soc/qcom/qdsp6/q6adm.c b/sound/soc/qcom/qdsp6/q6adm.c
+--- a/sound/soc/qcom/qdsp6/q6adm.c
++++ b/sound/soc/qcom/qdsp6/q6adm.c
+@@ -120,6 +120,7 @@
+ 	spinlock_t copps_list_lock;
+ 	struct aprv2_ibasic_rsp_result_t result;
+ 	struct mutex lock;
++	int close_ret;
+ 	wait_queue_head_t matrix_map_wait;
+ #ifdef CONFIG_DEBUG_FS
+ 	/* SPX speaker ADM SET/GET_PP_PARAMS probe */
+@@ -299,7 +300,7 @@
+ static int q6adm_device_close(struct q6adm *adm, struct q6copp *copp,
+ 			      int port_id, int copp_idx)
+ {
+-	struct apr_pkt close;
++	struct apr_pkt close = {};
+ 
+ 	close.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+ 					APR_HDR_LEN(APR_HDR_SIZE),
+@@ -321,6 +322,7 @@
+ 	int ret;
+ 
+ 	ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
++	adm->close_ret = min(ret, 0);
+ 	if (ret < 0)
+ 		dev_err(adm->dev, "Failed to close copp %d\n", ret);
+ 
+@@ -922,9 +924,13 @@
+  */
+ int q6adm_close(struct device *dev, struct q6copp *copp)
+ {
++	struct q6adm *adm = copp->adm;
++
++	/* The only caller, q6routing, serializes every close. */
++	adm->close_ret = 0;
+ 	kref_put(&copp->refcount, q6adm_free_copp);
+ 
+-	return 0;
++	return adm->close_ret;
+ }
+ EXPORT_SYMBOL_GPL(q6adm_close);
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6core.c b/sound/soc/qcom/qdsp6/q6core.c
+--- a/sound/soc/qcom/qdsp6/q6core.c
++++ b/sound/soc/qcom/qdsp6/q6core.c
+@@ -177,7 +177,7 @@
+ static int q6core_get_fwk_versions(struct q6core *core)
+ {
+ 	struct apr_device *adev = core->adev;
+-	struct apr_pkt pkt;
++	struct apr_pkt pkt = {};
+ 	int rc;
+ 
+ 	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+@@ -207,7 +207,7 @@
+ static int q6core_get_svc_versions(struct q6core *core)
+ {
+ 	struct apr_device *adev = core->adev;
+-	struct apr_pkt pkt;
++	struct apr_pkt pkt = {};
+ 	int rc;
+ 
+ 	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+@@ -232,7 +232,7 @@
+ static bool __q6core_is_adsp_ready(struct q6core *core)
+ {
+ 	struct apr_device *adev = core->adev;
+-	struct apr_pkt pkt;
++	struct apr_pkt pkt = {};
+ 	int rc;
+ 
+ 	core->get_state_supported = false;
