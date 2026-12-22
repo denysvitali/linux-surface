@@ -1,0 +1,174 @@
+Subject: [PATCH] slimbus: qcom-ngd: opt in to releasing the SPX power vote in s2idle
+
+With no audio stream ever started, the ADSP on a Surface Pro X did not
+sleep at all in s2idle, and CXSD and DDR stayed at zero. With the audio drivers
+blocked, the same kernel slept. The retained NGD power vote is the suspect.
+
+Releasing it collapses the core, and a register access after that hangs the
+CPU. Close the MMIO gate with the transmit lock held and the poll thread
+parked, then drain the worker and the interrupt handler before the request.
+Power up on resume through the normal path.
+
+This is for a trial without a started AFE port. It is off by default, and a
+port that keeps running may still hold the ADSP awake.
+
+diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
+--- a/drivers/slimbus/qcom-ngd-ctrl.c
++++ b/drivers/slimbus/qcom-ngd-ctrl.c
+@@ -237,6 +237,11 @@
+ MODULE_PARM_DESC(spx_s2idle_retain,
+ 	"WIP SPX-only s2idle retention of powered PIO controller (default false)");
+ 
++static bool spx_s2idle_poweroff;
++module_param(spx_s2idle_poweroff, bool, 0444);
++MODULE_PARM_DESC(spx_s2idle_poweroff,
++		 "Surface Pro X: with spx_s2idle_retain, release the NGD power vote in s2idle after blocking all register access");
++
+ static bool spx_pio_mode;
+ module_param(spx_pio_mode, bool, 0644);
+ MODULE_PARM_DESC(spx_pio_mode,
+@@ -331,6 +336,8 @@
+ 	bool qmi_module_pinned;
+ 	bool removing;
+ 	bool s2idle_retained;
++	bool s2idle_off;
++	int irq;
+ 	enum qcom_slim_ngd_state s2idle_state;
+ 	struct qmi_handle *s2idle_qmi_handle;
+ 	/*
+@@ -1139,6 +1146,11 @@
+ 	dev_info(ctrl->dev, "SPX: PIO poll thread started\n");
+ 
+ 	while (!kthread_should_stop()) {
++		if (kthread_should_park()) {
++			kthread_parkme();
++			continue;
++		}
++
+ 		if (!READ_ONCE(ctrl->mmio_alive)) {
+ 			msleep(50);
+ 			continue;
+@@ -2263,6 +2275,9 @@
+ 	dev_info(ctrl->dev, "SPX: NGD ver=0x%x, waiting for capability exchange\n",
+ 		 ctrl->ver);
+ 	if (spx_pio_mode) {
++		/* After s2idle, poll only now: reconf must not complete early. */
++		if (ctrl->pio_task)
++			kthread_unpark(ctrl->pio_task);
+ 		ret = qcom_slim_ngd_pio_wait_capability(ctrl);
+ 		if (ret)
+ 			return ret;
+@@ -3190,6 +3205,7 @@
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "request IRQ failed\n");
+ 
++	ctrl->irq = irq;
+ 	ctrl->dev = dev;
+ 	ctrl->framer.rootfreq = SLIM_ROOT_FREQ >> 3;
+ 	ctrl->framer.superfreq =
+@@ -3333,6 +3349,69 @@
+ 		READ_ONCE(dev->power.runtime_status) == RPM_ACTIVE;
+ }
+ 
++/*
++ * The ADSP does not sleep while Linux holds the NGD power vote, and an awake
++ * ADSP keeps the SoC out of CX and DDR sleep. The firmware collapses the core
++ * once the vote is gone, so every register user has to be out first.
++ */
++static int qcom_slim_ngd_s2idle_power_off(struct qcom_slim_ngd_ctrl *ctrl)
++{
++	int ret;
++
++	/*
++	 * A sender keeps tx_lock until its reply has arrived. Holding the lock
++	 * thus means that nobody needs the poll thread any more.
++	 */
++	mutex_lock(&ctrl->tx_lock);
++	ret = kthread_park(ctrl->pio_task);
++	if (!ret)
++		WRITE_ONCE(ctrl->mmio_alive, false);
++	mutex_unlock(&ctrl->tx_lock);
++	if (ret)
++		return ret;
++
++	/* Later senders and interrupts see the closed gate. */
++	cancel_work_sync(&ctrl->m_work);
++	synchronize_irq(ctrl->irq);
++
++	ctrl->s2idle_off = true;
++	ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
++	ret = qcom_slim_qmi_power_request(ctrl, false);
++	/* The core may be off even now. Keep the gate closed until resume. */
++	if (ret)
++		dev_err(ctrl->dev, "SPX: s2idle power-off failed: %d\n", ret);
++	else
++		dev_info(ctrl->dev, "SPX: s2idle power vote released\n");
++
++	return 0;
++}
++
++static int qcom_slim_ngd_s2idle_power_on(struct qcom_slim_ngd_ctrl *ctrl,
++					 struct device *dev)
++{
++	int ret;
++
++	ctrl->s2idle_off = false;
++	if (READ_ONCE(ctrl->removing) ||
++	    READ_ONCE(ctrl->state) != QCOM_SLIM_NGD_CTRL_ASLEEP ||
++	    !ctrl->s2idle_qmi_handle ||
++	    READ_ONCE(ctrl->qmi.handle) != ctrl->s2idle_qmi_handle) {
++		kthread_unpark(ctrl->pio_task);
++		dev_err(dev, "SPX: ADSP service changed during s2idle\n");
++		return -EIO;
++	}
++
++	ret = qcom_slim_ngd_runtime_resume(dev);
++	/* Still parked if power-up failed early or kept the logical address. */
++	kthread_unpark(ctrl->pio_task);
++	if (ret)
++		dev_err(dev, "SPX: s2idle power-up failed: %d\n", ret);
++	else
++		dev_info(dev, "SPX: s2idle power vote restored\n");
++
++	return ret;
++}
++
+ static int qcom_slim_ngd_system_suspend(struct device *dev)
+ {
+ 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
+@@ -3352,7 +3431,8 @@
+ 	}
+ 
+ 	/*
+-	 * Keep state, runtime PM, IRQs, MMIO and the QMI power vote intact.
++	 * Unless spx_s2idle_poweroff is set, keep state, runtime PM, IRQs,
++	 * MMIO and the QMI power vote intact.
+ 	 * In particular, do not call the force-runtime or power-off paths:
+ 	 * firmware can collapse the core and wedge an in-flight PIO access.
+ 	 * This deliberately makes no claim about reduced energy consumption.
+@@ -3360,6 +3440,14 @@
+ 	ctrl->s2idle_state = READ_ONCE(ctrl->state);
+ 	ctrl->s2idle_qmi_handle = READ_ONCE(ctrl->qmi.handle);
+ 	ctrl->s2idle_retained = true;
++	if (spx_s2idle_poweroff) {
++		ret = qcom_slim_ngd_s2idle_power_off(ctrl);
++		if (ret) {
++			ctrl->s2idle_retained = false;
++			ctrl->s2idle_qmi_handle = NULL;
++		}
++		goto out;
++	}
+ 	dev_info(dev, "SPX: WIP s2idle retention: keeping powered PIO core\n");
+ out:
+ 	mutex_unlock(&ctrl->ssr_lock);
+@@ -3375,7 +3463,9 @@
+ 		return pm_runtime_force_resume(dev);
+ 
+ 	mutex_lock(&ctrl->ssr_lock);
+-	if (!ctrl->s2idle_retained ||
++	if (ctrl->s2idle_off) {
++		ret = qcom_slim_ngd_s2idle_power_on(ctrl, dev);
++	} else if (!ctrl->s2idle_retained ||
+ 	    !qcom_slim_ngd_retention_ready(ctrl, dev) ||
+ 	    READ_ONCE(ctrl->state) != ctrl->s2idle_state ||
+ 	    READ_ONCE(ctrl->qmi.handle) != ctrl->s2idle_qmi_handle) {
