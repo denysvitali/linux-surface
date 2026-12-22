@@ -1,0 +1,70 @@
+Subject: [PATCH] arm64: dts: qcom: sc8180x: describe all APPS RSC TCSes
+
+The APPS RSC reports eight TCSes for DRV2, but only four were described:
+two active, one sleep and one wake. The hardware expects two active, three
+sleep and three wake TCSes, like SDM845, SM8150 and SM8250. The wake votes
+were therefore written to TCS3, a sleep TCS, and the actual wake TCSes
+stayed empty, so the SoC never entered CX or DDR sleep.
+
+On a Surface Pro X, changing only this property in s2idle raised the CXSD
+and DDR counts from 0 to 722 in a 30 s sleep.
+
+Also trace the programmed sets, a debug aid that is not for upstream.
+
+Fixes: 8575f197b077 ("arm64: dts: qcom: Introduce the SC8180x platform")
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8180x.dtsi b/arch/arm64/boot/dts/qcom/sc8180x.dtsi
+--- a/arch/arm64/boot/dts/qcom/sc8180x.dtsi
++++ b/arch/arm64/boot/dts/qcom/sc8180x.dtsi
+@@ -4430,8 +4430,8 @@
+ 			qcom,tcs-offset = <0xd00>;
+ 			qcom,drv-id = <2>;
+ 			qcom,tcs-config = <ACTIVE_TCS  2>,
+-					  <SLEEP_TCS   1>,
+-					  <WAKE_TCS    1>,
++					  <SLEEP_TCS   3>,
++					  <WAKE_TCS    3>,
+ 					  <CONTROL_TCS 0>;
+ 			label = "apps_rsc";
+ 			power-domains = <&cluster_pd>;
+diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
+--- a/drivers/soc/qcom/rpmh-rsc.c
++++ b/drivers/soc/qcom/rpmh-rsc.c
+@@ -25,6 +25,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
++#include <linux/suspend.h>
+ #include <linux/wait.h>
+ 
+ #include <clocksource/arm_arch_timer.h>
+@@ -749,6 +750,7 @@
+ {
+ 	struct tcs_group *tcs;
+ 	int tcs_id = 0, cmd_id = 0;
++	u32 i;
+ 	int ret;
+ 
+ 	tcs = get_tcs_for_msg(drv, msg);
+@@ -757,10 +759,17 @@
+ 
+ 	/* find the TCS id and the command in the TCS to write to */
+ 	ret = find_slots(tcs, msg, &tcs_id, &cmd_id);
+-	if (!ret)
+-		__tcs_buffer_write(drv, tcs_id, cmd_id, msg);
+-
+-	return ret;
++	if (ret)
++		return ret;
++
++	__tcs_buffer_write(drv, tcs_id, cmd_id, msg);
++	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
++		for (i = 0; i < msg->num_cmds; i++)
++			pr_debug("SPX TCS %s %d.%u addr=%#x data=%#x\n",
++				 msg->state == RPMH_SLEEP_STATE ? "sleep" : "wake",
++				 tcs_id, cmd_id + i, msg->cmds[i].addr, msg->cmds[i].data);
++
++	return 0;
+ }
+ 
+ /**
