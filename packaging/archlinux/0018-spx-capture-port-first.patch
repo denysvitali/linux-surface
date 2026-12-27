@@ -1,0 +1,109 @@
+Subject: [PATCH] ASoC: q6afe-dai: opt in to stopping the SPX microphone port first
+
+Closing the microphone removes its SLIMbus channel in the codec's trigger.
+The AFE port on the ADSP is only stopped later, on shutdown. Qualcomm's
+drivers do it the other way round: the port stops with the back end's
+shutdown, and the channel goes with the codec's stream stop event after it.
+
+On a Surface Pro X, four of five sleeps after a microphone close kept the
+bus powered and the ADSP awake, until the next reboot. The bus reported
+RECFG_DONE after each of 8 channel activations and after none of 7
+removals, so a removal seems to stay pending while the port is connected.
+
+With spx_capture_port_first=1, stop the port in the CPU DAI's trigger,
+which runs before the codec's. A start without a prepare starts it again,
+and so does the wake after s2idle. The switch works at runtime, to compare
+both orders on one boot. It is off by default.
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -381,6 +381,11 @@ module_param(spx_no_port_stop, bool, 0644);
+ MODULE_PARM_DESC(spx_no_port_stop,
+ 		 "Surface Pro X: never send AFE port STOP (stop wedges the ADSP)");
+ 
++static bool spx_capture_port_first;
++module_param(spx_capture_port_first, bool, 0644);
++MODULE_PARM_DESC(spx_capture_port_first,
++		 "Surface Pro X: stop the microphone's AFE port before the codec removes its SLIMbus channel");
++
+ static bool q6afe_dai_keep_port_running(int port_id)
+ {
+ 	return spx_no_port_stop ||
+@@ -472,6 +477,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+ 		return -EINVAL;
+ 	}
+ 
++	dai_data->spx_port_asleep[dai->id] = false;
+ 	rc = q6afe_port_start(dai_data->port[dai->id]);
+ 	if (rc < 0) {
+ 		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
+@@ -778,11 +784,68 @@ static const struct snd_soc_dai_ops q6i2s_ops = {
+ 	.set_sysclk		= q6afe_mi2s_set_sysclk,
+ };
+ 
++/*
++ * Surface Pro X: the codec removes a stream's channel from the bus manager in
++ * its own trigger, right after this one. The manager must not do that while the
++ * AFE port is still connected to the channel, see Qualcomm's shutdown order.
++ */
++static int q6slim_trigger(struct snd_pcm_substream *substream, int cmd,
++			  struct snd_soc_dai *dai)
++{
++	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
++	int ret;
++
++	if (dai->id != SLIMBUS_0_TX ||
++	    !of_machine_is_compatible("microsoft,surface-pro-x"))
++		return 0;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		/* Normally started by prepare. Not every start has one. */
++		if (dai_data->is_port_started[dai->id])
++			return 0;
++		dai_data->spx_port_asleep[dai->id] = false;
++		ret = q6afe_port_start(dai_data->port[dai->id]);
++		if (ret < 0) {
++			dev_err(dai->dev, "SPX: microphone port start failed: %d\n", ret);
++			return ret;
++		}
++		dai_data->is_port_started[dai->id] = true;
++		return 0;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		if (!READ_ONCE(spx_capture_port_first) ||
++		    !dai_data->is_port_started[dai->id] ||
++		    q6afe_dai_keep_port_running(dai->id))
++			return 0;
++		ret = q6afe_port_stop(dai_data->port[dai->id]);
++		if (ret < 0) {
++			dev_err(dai->dev, "SPX: microphone port stop failed: %d\n", ret);
++			return ret;
++		}
++		dai_data->is_port_started[dai->id] = false;
++		if (cmd == SNDRV_PCM_TRIGGER_SUSPEND) {
++			/* q6afe_dai_spx_resume() starts it again. */
++			dai_data->spx_port_asleep[dai->id] = true;
++			dev_info(dai->dev, "SPX: microphone port stopped for s2idle\n");
++		} else {
++			dev_info(dai->dev, "SPX: microphone port stopped before its channel\n");
++		}
++		return 0;
++	default:
++		return 0;
++	}
++}
++
+ static const struct snd_soc_dai_ops q6slim_ops = {
+ 	.probe			= msm_dai_q6_dai_probe,
+ 	.remove			= msm_dai_q6_dai_remove,
+ 	.prepare		= q6afe_dai_prepare,
+ 	.hw_params		= q6slim_hw_params,
++	.trigger		= q6slim_trigger,
+ 	.shutdown		= q6afe_dai_shutdown,
+ 	.set_channel_map	= q6slim_set_channel_map,
+ };
