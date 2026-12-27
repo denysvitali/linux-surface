@@ -1,0 +1,75 @@
+Subject: [PATCH] wifi: ath10k: map the MIC of protected management frames
+
+ath10k_mgmt_over_wmi_tx_work() maps a frame for the device, and only then
+ath10k_wmi_tlv_op_gen_mgmt_tx_send() extends it by the 8 bytes of the CCMP
+MIC. The device is told the new length and reads the MIC past the mapping.
+The completion and the cleanup unmap the new length as well.
+
+Nothing happens while both ends are in one page. If the MIC starts the next
+one, the read faults and the WCN3990 firmware crashes. Unmapping two pages of
+a mapping of one then warns in io-pgtable-arm and returns an IOVA range to the
+allocator that it never handed out. Two buffers can get the same address from
+there on, until a reboot: arm_lpae_init_pte() warns for each collision and the
+frame is dropped. A Surface Pro X logged more than 33000 in 15 hours.
+
+  arm-smmu 15000000.iommu: Unhandled context fault: fsr=0x402, iova=0x7fde91000
+  ath10k_snoc 18800000.wifi: firmware crashed!
+  WARNING: drivers/iommu/dma-iommu.c:839 at __iommu_dma_unmap
+   ath10k_wmi_mgmt_tx_clean_up_pending
+  WARNING: drivers/iommu/io-pgtable-arm.c:402 at arm_lpae_init_pte
+
+Make room for the MIC before the frame is mapped. Only links with management
+frame protection send such frames.
+
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -4367,6 +4367,22 @@ void ath10k_mgmt_over_wmi_tx_purge(struct ath10k *ar)
+ 	}
+ }
+ 
++/* The device reads the MIC of a protected management frame from the frame
++ * itself. Make room for it before the frame is mapped: extending the skb
++ * afterwards leaves the MIC outside of the mapping, and unmaps more than was
++ * mapped.
++ */
++static void ath10k_mgmt_tx_reserve_mic(struct sk_buff *skb)
++{
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++
++	if ((ieee80211_is_action(hdr->frame_control) ||
++	     ieee80211_is_deauth(hdr->frame_control) ||
++	     ieee80211_is_disassoc(hdr->frame_control)) &&
++	    ieee80211_has_protected(hdr->frame_control))
++		skb_put(skb, IEEE80211_CCMP_MIC_LEN);
++}
++
+ void ath10k_mgmt_over_wmi_tx_work(struct work_struct *work)
+ {
+ 	struct ath10k *ar = container_of(work, struct ath10k, wmi_mgmt_tx_work);
+@@ -4381,6 +4397,7 @@ void ath10k_mgmt_over_wmi_tx_work(struct work_struct *work)
+ 
+ 		if (test_bit(ATH10K_FW_FEATURE_MGMT_TX_BY_REF,
+ 			     ar->running_fw->fw_file.fw_features)) {
++			ath10k_mgmt_tx_reserve_mic(skb);
+ 			paddr = dma_map_single(ar->dev, skb->data,
+ 					       skb->len, DMA_TO_DEVICE);
+ 			if (dma_mapping_error(ar->dev, paddr)) {
+diff --git a/drivers/net/wireless/ath/ath10k/wmi-tlv.c b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.c
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+@@ -3141,14 +3141,6 @@ ath10k_wmi_tlv_op_gen_mgmt_tx_send(struct ath10k *ar, struct sk_buff *msdu,
+ 
+ 	len = sizeof(*cmd) + 2 * sizeof(*tlv);
+ 
+-	if ((ieee80211_is_action(hdr->frame_control) ||
+-	     ieee80211_is_deauth(hdr->frame_control) ||
+-	     ieee80211_is_disassoc(hdr->frame_control)) &&
+-	     ieee80211_has_protected(hdr->frame_control)) {
+-		skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+-		buf_len += IEEE80211_CCMP_MIC_LEN;
+-	}
+-
+ 	buf_len = min_t(u32, buf_len, WMI_TLV_MGMT_TX_FRAME_MAX_LEN);
+ 	buf_len = round_up(buf_len, 4);
+ 
