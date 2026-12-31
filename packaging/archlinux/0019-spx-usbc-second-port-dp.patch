@@ -1,0 +1,618 @@
+Subject: [PATCH] platform/surface: send DisplayPort video to both SPX USB-C ports
+
+Only the primary USB-C port had a DisplayPort controller. The device tree
+left DP1 disabled, and the USC event forwarder acknowledged the second
+port's events as unhandled. A monitor there got USB but never a picture.
+
+The Windows driver uses the secondary combo PHY at 0x088ed000 for USC
+port 1, with the same event layout and CC polarity register as port 0.
+sc8180x.dtsi already connects that PHY to DP1 and DPU interface 4.
+
+Enable DP1, describe the second connector and let the forwarder keep the
+bridge, PHY switch and link state of each port separately. A port whose
+controller is disabled is skipped, so older device trees keep working.
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8180x-surface-pro-x.dts b/arch/arm64/boot/dts/qcom/sc8180x-surface-pro-x.dts
+index de7c5db99747..454843a9ee35 100644
+--- a/arch/arm64/boot/dts/qcom/sc8180x-surface-pro-x.dts
++++ b/arch/arm64/boot/dts/qcom/sc8180x-surface-pro-x.dts
+@@ -49,6 +49,24 @@ spx_usbc0_ss: endpoint {
+ 		};
+ 	};
+ 
++	/* USC port one is wired to the secondary USB3/DP combo PHY. */
++	usb-c-connector1 {
++		compatible = "usb-c-connector";
++		label = "USB-C port 1";
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@1 {
++				reg = <1>;
++				spx_usbc1_ss: endpoint {
++					remote-endpoint = <&usb_sec_qmpphy_out>;
++				};
++			};
++		};
++	};
++
+ 	backlight: backlight {
+ 		compatible = "pwm-backlight";
+ 
+@@ -1359,11 +1377,15 @@ &mdss_edp_out {
+        remote-endpoint = <&edp_panel_in>;
+ };
+ 
+-/* The connected USB-C receptacle is on the primary USB3/DP combo PHY. */
++/* Each USB-C receptacle has its own combo PHY and DP controller. */
+ &mdss_dp0 {
+ 	status = "okay";
+ };
+ 
++&mdss_dp1 {
++	status = "okay";
++};
++
+ &edp_phy {
+ 	vdda-pll-supply = <&vreg_l5e_0p88>;
+ 	vdda-phy-supply = <&vreg_l3c_1p2>;
+@@ -1406,11 +1428,18 @@ &usb_sec_hsphy {
+ };
+ 
+ &usb_sec_qmpphy {
++	orientation-switch;
++	mode-switch;
++	qcom,firmware-managed-typec;
+ 	status = "okay";
+ 	vdda-phy-supply = <&vreg_l3c_1p2>;
+ 	vdda-pll-supply = <&vreg_l9e_0p88>;
+ };
+ 
++&usb_sec_qmpphy_out {
++	remote-endpoint = <&spx_usbc1_ss>;
++};
++
+ &usb_sec {
+ 	status = "okay";
+ };
+diff --git a/drivers/platform/surface/surface_aggregator_usbc.c b/drivers/platform/surface/surface_aggregator_usbc.c
+index 67d185d18efb..ccacfb80c9e4 100644
+--- a/drivers/platform/surface/surface_aggregator_usbc.c
++++ b/drivers/platform/surface/surface_aggregator_usbc.c
+@@ -1,10 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Experimental Surface Pro X USC-to-DP0 hotplug forwarding.
++ * Experimental Surface Pro X USC-to-DisplayPort hotplug forwarding.
+  * Probe waits for SSAM and MSM startup. A pre-connected dock has supplied
+  * startup events, but there is no initial-state query or guaranteed replay.
+- * PHY orientation and lane switching are opt-in; second-port routing is absent;
+- * DP-only mux forwarding and visible output remain unverified.
++ * USC port 0 is wired to the primary combo PHY and DP0, port 1 to the
++ * secondary combo PHY and DP1. PHY orientation and lane switching are opt-in;
++ * DP-only mux forwarding remains unverified.
+  * Never unbind/reload live MSM components when testing this driver.
+  */
+ #include <linux/module.h>
+@@ -23,24 +24,28 @@
+ #include <drm/drm_device.h>
+ #include <drm/msm_dp_bridge.h>
+ 
+-#define SPX_USBC0_PATH "/usb-c-connector0"
+-
+ static bool phy_orientation;
+ module_param(phy_orientation, bool, 0444);
+-MODULE_PARM_DESC(phy_orientation, "Enable experimental port-zero PHY orientation switching");
++MODULE_PARM_DESC(phy_orientation, "Enable experimental PHY orientation switching");
+ 
+ static bool phy_lane_mode;
+ module_param(phy_lane_mode, bool, 0444);
+-MODULE_PARM_DESC(phy_lane_mode, "Enable experimental port-zero DP PHY lane-mode forwarding");
++MODULE_PARM_DESC(phy_lane_mode, "Enable experimental DP PHY lane-mode forwarding");
+ 
+-#define SPX_DP0_PATH "/soc@0/display-subsystem@ae00000/displayport-controller@ae90000"
++#define SPX_MDSS_PATH "/soc@0/display-subsystem@ae00000/"
+ 
+-struct spx_usbc {
++static const struct {
++	const char *dp;
++	const char *connector;
++} spx_usbc_paths[] = {
++	{ SPX_MDSS_PATH "displayport-controller@ae90000", "/usb-c-connector0" },
++	{ SPX_MDSS_PATH "displayport-controller@ae98000", "/usb-c-connector1" },
++};
++
++struct spx_usbc_port {
+ 	struct device *dev;
+-	struct ssam_controller *ctrl;
++	unsigned int index;
+ 	struct drm_bridge *bridge;
+-	struct ssam_event_notifier notifier;
+-	struct workqueue_struct *wq;
+ 	bool connected;
+ 	struct typec_switch *sw;
+ 	enum typec_orientation orientation;
+@@ -50,6 +55,15 @@ struct spx_usbc {
+ 	bool lane_mode_valid;
+ };
+ 
++struct spx_usbc {
++	struct device *dev;
++	struct ssam_controller *ctrl;
++	struct ssam_event_notifier notifier;
++	struct workqueue_struct *wq;
++	/* A port without a bridge has its DP controller disabled. */
++	struct spx_usbc_port ports[ARRAY_SIZE(spx_usbc_paths)];
++};
++
+ struct spx_usbc_ack {
+ 	__le32 sequence;
+ 	__le32 port;
+@@ -68,9 +82,9 @@ struct spx_usbc_event {
+ 	u8 hpd_irq;
+ };
+ 
+-static bool spx_usbc_hpd(struct spx_usbc *usbc, bool connected)
++static bool spx_usbc_hpd(struct spx_usbc_port *port, bool connected)
+ {
+-	struct drm_bridge *bridge = usbc->bridge;
++	struct drm_bridge *bridge = port->bridge;
+ 	bool ready;
+ 	int idx;
+ 
+@@ -109,16 +123,16 @@ static bool spx_usbc_dp_event(const struct spx_usbc_event *event)
+ 	}
+ }
+ 
+-static int spx_usbc_orientation(struct spx_usbc *usbc,
++static int spx_usbc_orientation(struct spx_usbc_port *port,
+ 				const struct spx_usbc_event *event)
+ {
+ 	enum typec_orientation orientation;
+ 	int ret;
+ 
+-	if (!usbc->sw)
++	if (!port->sw)
+ 		return 0;
+ 
+-	/* CC polarity and primary-PHY routing are proven by the Windows driver. */
++	/* CC polarity and PHY routing are proven by the Windows driver. */
+ 	if (event->cc_state == 2)
+ 		orientation = TYPEC_ORIENTATION_NONE;
+ 	else if (event->cc_state == 1)
+@@ -127,29 +141,30 @@ static int spx_usbc_orientation(struct spx_usbc *usbc,
+ 		orientation = TYPEC_ORIENTATION_NORMAL;
+ 
+ 	/* QMP changes can reset USB and AUX; never switch a live DP connection. */
+-	if (orientation != TYPEC_ORIENTATION_NONE && usbc->connected &&
+-	    (!usbc->orientation_valid || orientation != usbc->orientation))
++	if (orientation != TYPEC_ORIENTATION_NONE && port->connected &&
++	    (!port->orientation_valid || orientation != port->orientation))
+ 		return -EBUSY;
+ 
+-	ret = typec_switch_set(usbc->sw, orientation);
++	ret = typec_switch_set(port->sw, orientation);
+ 	if (ret)
+ 		return ret;
+ 
+ 	if (orientation == TYPEC_ORIENTATION_NONE) {
+ 		/* QMP's NONE callback preserves its last hardware polarity. */
+-		usbc->orientation_valid = false;
++		port->orientation_valid = false;
+ 	} else {
+-		if (!usbc->orientation_valid || orientation != usbc->orientation)
+-			dev_info(usbc->dev, "USC port 0 PHY orientation %s applied (cc=%u)\n",
++		if (!port->orientation_valid || orientation != port->orientation)
++			dev_info(port->dev, "USC port %u PHY orientation %s applied (cc=%u)\n",
++				 port->index,
+ 				 orientation == TYPEC_ORIENTATION_REVERSE ? "reverse" : "normal",
+ 				 event->cc_state);
+-		usbc->orientation = orientation;
+-		usbc->orientation_valid = true;
++		port->orientation = orientation;
++		port->orientation_valid = true;
+ 	}
+ 	return 0;
+ }
+ 
+-static int spx_usbc_lane_mode(struct spx_usbc *usbc,
++static int spx_usbc_lane_mode(struct spx_usbc_port *port,
+ 			      const struct spx_usbc_event *event)
+ {
+ 	/* Only a synchronous mux descriptor, not a registered PD altmode. */
+@@ -157,7 +172,7 @@ static int spx_usbc_lane_mode(struct spx_usbc *usbc,
+ 	struct typec_mux_state state = { .alt = &alt };
+ 	int ret;
+ 
+-	if (!usbc->mux)
++	if (!port->mux)
+ 		return 0;
+ 
+ 	/*
+@@ -167,16 +182,16 @@ static int spx_usbc_lane_mode(struct spx_usbc *usbc,
+ 	state.mode = event->mux_mode == 2 ? TYPEC_DP_STATE_C : TYPEC_DP_STATE_D;
+ 
+ 	/* Never reset a live DP link; QMP also guards pre-existing active DP. */
+-	if (usbc->connected &&
+-	    (!usbc->lane_mode_valid || state.mode != usbc->lane_mode))
++	if (port->connected &&
++	    (!port->lane_mode_valid || state.mode != port->lane_mode))
+ 		return -EBUSY;
+ 
+-	ret = typec_mux_set(usbc->mux, &state);
++	ret = typec_mux_set(port->mux, &state);
+ 	if (ret)
+ 		return ret;
+ 
+-	usbc->lane_mode = state.mode;
+-	usbc->lane_mode_valid = true;
++	port->lane_mode = state.mode;
++	port->lane_mode_valid = true;
+ 	return 0;
+ }
+ 
+@@ -192,66 +207,73 @@ static void spx_usbc_event_work(struct work_struct *work)
+ 		.length = sizeof(event->ack),
+ 		.payload = (u8 *)&event->ack,
+ 	};
++	u32 index = le32_to_cpu(event->ack.port);
++	struct spx_usbc_port *port;
+ 	bool notify = false;
+ 	bool connected = false;
+ 	int ret;
+ 
+-	/* Only USC port zero is known to route to the primary DP controller. */
+-	if (le32_to_cpu(event->ack.port) == 0) {
+-		if (spx_usbc_dp_event(event)) {
+-			connected = event->hpd_level == 1;
+-			/* IRQ delivery is separate from a real level transition. */
+-			notify = !event->hpd_irq || connected != usbc->connected;
+-		} else if (event->mux_mode == 0 && event->cc_state == 2) {
+-			notify = true;
+-		}
++	if (index >= ARRAY_SIZE(usbc->ports) || !usbc->ports[index].bridge)
++		goto ack;
++	port = &usbc->ports[index];
+ 
+-		/* HPD-low must reach DP even if the reported routing changed. */
+-		if (connected) {
+-			ret = spx_usbc_orientation(usbc, event);
+-			if (ret) {
+-				dev_warn_ratelimited(usbc->dev, "USC PHY orientation unavailable: %d\n", ret);
+-				goto ack;
+-			}
+-			ret = spx_usbc_lane_mode(usbc, event);
+-			if (ret) {
+-				dev_warn_ratelimited(usbc->dev,
+-						     "USC PHY lane mode unavailable: %d\n", ret);
+-				goto ack;
+-			}
++	if (spx_usbc_dp_event(event)) {
++		connected = event->hpd_level == 1;
++		/* IRQ delivery is separate from a real level transition. */
++		notify = !event->hpd_irq || connected != port->connected;
++	} else if (event->mux_mode == 0 && event->cc_state == 2) {
++		notify = true;
++	}
++
++	/* HPD-low must reach DP even if the reported routing changed. */
++	if (connected) {
++		ret = spx_usbc_orientation(port, event);
++		if (ret) {
++			dev_warn_ratelimited(usbc->dev, "USC port %u PHY orientation unavailable: %d\n",
++					     index, ret);
++			goto ack;
++		}
++		ret = spx_usbc_lane_mode(port, event);
++		if (ret) {
++			dev_warn_ratelimited(usbc->dev, "USC port %u PHY lane mode unavailable: %d\n",
++					     index, ret);
++			goto ack;
+ 		}
+ 	}
+ 
+ 	if (notify) {
+-		if (spx_usbc_hpd(usbc, connected)) {
+-			usbc->connected = connected;
++		if (spx_usbc_hpd(port, connected)) {
++			port->connected = connected;
+ 			/* NONE preserves hardware routing; do not reset lanes here. */
+ 			if (event->mux_mode == 0 && event->cc_state == 2) {
+-				ret = spx_usbc_orientation(usbc, event);
++				ret = spx_usbc_orientation(port, event);
+ 				if (ret)
+ 					dev_warn_ratelimited(usbc->dev,
+-							     "USC PHY detach unavailable: %d\n", ret);
++							     "USC port %u PHY detach unavailable: %d\n",
++							     index, ret);
+ 			}
+ 			/* A firmware IRQ still needs explicit sink request handling. */
+ 			if (!event->hpd_irq)
+ 				event->ack.handled = cpu_to_le32(1);
+ 			dev_info(usbc->dev,
+-				 "USC DP port 0 %s (cc=%u, mux=%u, high-speed=%u, pin=%u, irq=%u)\n",
+-				 connected ? "connected" : "disconnected",
++				 "USC DP port %u %s (cc=%u, mux=%u, high-speed=%u, pin=%u, irq=%u)\n",
++				 index, connected ? "connected" : "disconnected",
+ 				 event->cc_state, event->mux_mode, event->high_speed,
+ 				 event->dp_pin, event->hpd_irq);
+ 		} else {
+-			dev_warn_ratelimited(usbc->dev, "DP HPD unavailable; replug after display startup\n");
++			dev_warn_ratelimited(usbc->dev, "DP port %u HPD unavailable; replug after display startup\n",
++					     index);
+ 		}
+ 	}
+-	if (le32_to_cpu(event->ack.port) == 0 && spx_usbc_dp_event(event) &&
+-	    event->hpd_irq && event->hpd_level == 1 && usbc->connected) {
+-		ret = msm_dp_bridge_hpd_irq(usbc->bridge);
++	if (spx_usbc_dp_event(event) && event->hpd_irq && event->hpd_level == 1 &&
++	    port->connected) {
++		ret = msm_dp_bridge_hpd_irq(port->bridge);
+ 		if (!ret) {
+ 			event->ack.handled = cpu_to_le32(1);
+-			dev_dbg(usbc->dev, "USC DP HPD IRQ processed\n");
++			dev_dbg(usbc->dev, "USC DP port %u HPD IRQ processed\n", index);
+ 		} else {
+-			dev_warn_ratelimited(usbc->dev, "USC DP HPD IRQ failed: %d\n", ret);
++			dev_warn_ratelimited(usbc->dev, "USC DP port %u HPD IRQ failed: %d\n",
++					     index, ret);
+ 		}
+ 	}
+ 
+@@ -307,103 +329,153 @@ static int spx_usbc_link(struct device *consumer, struct device *supplier)
+ 	return ret;
+ }
+ 
+-static int spx_usbc_probe(struct platform_device *pdev)
++static void spx_usbc_port_put(struct spx_usbc_port *port)
++{
++	typec_mux_put(port->mux);
++	typec_switch_put(port->sw);
++	drm_bridge_put(port->bridge);
++	memset(port, 0, sizeof(*port));
++}
++
++static void spx_usbc_ports_put(struct spx_usbc *usbc)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(usbc->ports); i++)
++		spx_usbc_port_put(&usbc->ports[i]);
++}
++
++static int spx_usbc_port_phy(struct spx_usbc_port *port)
+ {
+-	struct device *dev = &pdev->dev;
+-	struct platform_device *dpdev;
+ 	struct device_node *node;
++	int ret = 0;
++
++	if (!phy_orientation)
++		return 0;
++
++	node = of_find_node_by_path(spx_usbc_paths[port->index].connector);
++	if (!node)
++		return -ENODEV;
++
++	port->sw = fwnode_typec_switch_get(of_fwnode_handle(node));
++	if (IS_ERR_OR_NULL(port->sw)) {
++		ret = port->sw ? PTR_ERR(port->sw) : -ENODEV;
++		port->sw = NULL;
++		goto out;
++	}
++	if (phy_lane_mode) {
++		port->mux = fwnode_typec_mux_get(of_fwnode_handle(node));
++		if (IS_ERR_OR_NULL(port->mux)) {
++			ret = port->mux ? PTR_ERR(port->mux) : -ENODEV;
++			port->mux = NULL;
++		}
++	}
++out:
++	of_node_put(node);
++	return ret;
++}
++
++/* Returns zero with no bridge if this port's DP controller is disabled. */
++static int spx_usbc_port_init(struct spx_usbc *usbc, unsigned int index)
++{
++	struct spx_usbc_port *port = &usbc->ports[index];
++	struct platform_device *dpdev;
+ 	struct drm_bridge *bridge;
+-	struct spx_usbc *usbc;
++	struct device_node *node;
+ 	bool ready;
+ 	int ret;
+ 
+-	usbc = devm_kzalloc(dev, sizeof(*usbc), GFP_KERNEL);
+-	if (!usbc)
+-		return -ENOMEM;
+-	usbc->dev = dev;
+-
+-	node = of_find_node_by_path(SPX_DP0_PATH);
++	node = of_find_node_by_path(spx_usbc_paths[index].dp);
+ 	if (!of_device_is_available(node)) {
+ 		of_node_put(node);
+-		return -ENODEV;
++		return 0;
+ 	}
+ 
+-	usbc->ctrl = ssam_client_bind(dev);
+-	if (IS_ERR(usbc->ctrl)) {
+-		of_node_put(node);
+-		ret = PTR_ERR(usbc->ctrl);
+-		/* This driver only registers on the SSAM-equipped Surface Pro X. */
+-		if (ret == -ENODEV)
+-			ret = -EPROBE_DEFER;
+-		return dev_err_probe(dev, ret, "SSAM is not ready\n");
+-	}
++	port->dev = usbc->dev;
++	port->index = index;
+ 
+ 	dpdev = of_find_device_by_node(node);
+ 	bridge = of_drm_find_and_get_bridge(node);
+ 	of_node_put(node);
++	port->bridge = bridge;
+ 	if (!dpdev || !bridge) {
+ 		ret = -EPROBE_DEFER;
+-		goto err_provider;
++		goto err;
+ 	}
+ 
+-	ret = spx_usbc_link(dev, &dpdev->dev);
++	ret = spx_usbc_link(usbc->dev, &dpdev->dev);
+ 	if (ret)
+-		goto err_provider;
++		goto err;
+ 
+ 	if (bridge->type != DRM_MODE_CONNECTOR_DisplayPort) {
+ 		ret = -ENODEV;
+-		goto err_provider;
++		goto err;
+ 	}
+ 	/* A registered bridge need not yet have an encoder or HPD callback. */
+ 	if (!bridge->dev || !bridge->encoder) {
+ 		ret = -EPROBE_DEFER;
+-		goto err_provider;
++		goto err;
+ 	}
+-	ret = spx_usbc_link(dev, bridge->dev->dev);
++	ret = spx_usbc_link(usbc->dev, bridge->dev->dev);
+ 	if (ret)
+-		goto err_provider;
++		goto err;
+ 	mutex_lock(&bridge->hpd_mutex);
+ 	ready = bridge->hpd_cb;
+ 	mutex_unlock(&bridge->hpd_mutex);
+ 	if (!ready) {
+ 		ret = -EPROBE_DEFER;
+-		goto err_provider;
++		goto err;
+ 	}
++
++	ret = spx_usbc_port_phy(port);
++	if (ret)
++		goto err;
+ 	put_device(&dpdev->dev);
+-	usbc->bridge = bridge;
++	return 0;
++
++err:
++	if (dpdev)
++		put_device(&dpdev->dev);
++	spx_usbc_port_put(port);
++	return dev_err_probe(usbc->dev, ret, "DP%u bridge is not ready\n", index);
++}
+ 
+-	if (phy_lane_mode && !phy_orientation) {
+-		ret = -EINVAL;
+-		goto err_bridge;
++static int spx_usbc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct spx_usbc *usbc;
++	unsigned int i;
++	int ret;
++
++	if (phy_lane_mode && !phy_orientation)
++		return -EINVAL;
++
++	usbc = devm_kzalloc(dev, sizeof(*usbc), GFP_KERNEL);
++	if (!usbc)
++		return -ENOMEM;
++	usbc->dev = dev;
++
++	usbc->ctrl = ssam_client_bind(dev);
++	if (IS_ERR(usbc->ctrl)) {
++		ret = PTR_ERR(usbc->ctrl);
++		/* This driver only registers on the SSAM-equipped Surface Pro X. */
++		if (ret == -ENODEV)
++			ret = -EPROBE_DEFER;
++		return dev_err_probe(dev, ret, "SSAM is not ready\n");
+ 	}
+ 
+-	if (phy_orientation) {
+-		node = of_find_node_by_path(SPX_USBC0_PATH);
+-		if (!node) {
+-			ret = -ENODEV;
+-			goto err_bridge;
+-		}
+-		usbc->sw = fwnode_typec_switch_get(of_fwnode_handle(node));
+-		if (IS_ERR_OR_NULL(usbc->sw)) {
+-			ret = usbc->sw ? PTR_ERR(usbc->sw) : -ENODEV;
+-			usbc->sw = NULL;
+-			of_node_put(node);
+-			goto err_bridge;
+-		}
+-		if (phy_lane_mode)
+-			usbc->mux = fwnode_typec_mux_get(of_fwnode_handle(node));
+-		of_node_put(node);
+-		if (phy_lane_mode && IS_ERR_OR_NULL(usbc->mux)) {
+-			ret = usbc->mux ? PTR_ERR(usbc->mux) : -ENODEV;
+-			usbc->mux = NULL;
+-			goto err_bridge;
+-		}
++	for (i = 0; i < ARRAY_SIZE(usbc->ports); i++) {
++		ret = spx_usbc_port_init(usbc, i);
++		if (ret)
++			goto err_ports;
+ 	}
++	if (!usbc->ports[0].bridge && !usbc->ports[1].bridge)
++		return -ENODEV;
+ 
+ 	usbc->wq = alloc_ordered_workqueue("spx_usbc", WQ_MEM_RECLAIM | WQ_FREEZABLE);
+ 	if (!usbc->wq) {
+ 		ret = -ENOMEM;
+-		goto err_bridge;
++		goto err_ports;
+ 	}
+ 	usbc->notifier = (struct ssam_event_notifier) {
+ 		.base = { .priority = 1, .fn = spx_usbc_notify },
+@@ -419,23 +491,17 @@ static int spx_usbc_probe(struct platform_device *pdev)
+ 		goto err_wq;
+ 
+ 	platform_set_drvdata(pdev, usbc);
+-	dev_info(dev, "experimental DP0 forwarding ready; replug dock (PHY orientation %s, lane mode %s)\n",
++	dev_info(dev, "DP forwarding ready on port 0 %s, port 1 %s; replug dock (PHY orientation %s, lane mode %s)\n",
++		 usbc->ports[0].bridge ? "yes" : "no", usbc->ports[1].bridge ? "yes" : "no",
+ 		 phy_orientation ? "enabled" : "disabled",
+ 		 phy_lane_mode ? "enabled" : "disabled");
+ 	return 0;
+ 
+ err_wq:
+ 	destroy_workqueue(usbc->wq);
+-err_bridge:
+-	typec_mux_put(usbc->mux);
+-	typec_switch_put(usbc->sw);
+-	drm_bridge_put(bridge);
++err_ports:
++	spx_usbc_ports_put(usbc);
+ 	return ret;
+-err_provider:
+-	if (dpdev)
+-		put_device(&dpdev->dev);
+-	drm_bridge_put(bridge);
+-	return dev_err_probe(dev, ret, "DP0 bridge is not ready\n");
+ }
+ 
+ static void spx_usbc_remove(struct platform_device *pdev)
+@@ -447,9 +513,7 @@ static void spx_usbc_remove(struct platform_device *pdev)
+ 	ssam_notifier_unregister(usbc->ctrl, &usbc->notifier);
+ 	destroy_workqueue(usbc->wq);
+ 	usbc->wq = NULL;
+-	typec_mux_put(usbc->mux);
+-	typec_switch_put(usbc->sw);
+-	drm_bridge_put(usbc->bridge);
++	spx_usbc_ports_put(usbc);
+ }
+ 
+ static struct platform_driver spx_usbc_driver = {
+@@ -495,6 +559,6 @@ static void __exit spx_usbc_exit(void)
+ }
+ module_exit(spx_usbc_exit);
+ 
+-MODULE_DESCRIPTION("Experimental Surface Pro X USC-to-DP0 hotplug forwarding");
++MODULE_DESCRIPTION("Experimental Surface Pro X USC-to-DisplayPort hotplug forwarding");
+ MODULE_LICENSE("GPL");
+ MODULE_SOFTDEP("pre: msm surface_aggregator");
