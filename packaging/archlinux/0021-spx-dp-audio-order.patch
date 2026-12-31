@@ -1,0 +1,32 @@
+Subject: [PATCH] ASoC: qcom: sdm845: enable DisplayPort audio before its AFE port
+
+Starting the DisplayPort AFE port timed out on the Surface Pro X, and the
+next start returned ADSP_EALREADY. The core prepares the CPU DAI, which
+starts the port, before the codec, which enables audio in the DP controller.
+The controller was enabled in hw_params, before the port, until commit
+98a8920e7b07 ("drm/msm/dp: reuse generic HDMI codec implementation").
+
+Prepare the codec from the link, which runs first. The core prepares it
+again afterwards; that only writes the same registers.
+
+diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -525,6 +525,17 @@
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int ret;
++
++	/*
++	 * The DSP answers a DisplayPort start only once the controller's audio
++	 * is on, but the core prepares the CPU DAI before the codec.
++	 */
++	if (cpu_dai->id == DISPLAY_PORT_RX || cpu_dai->id == DISPLAY_PORT_RX_1) {
++		ret = snd_soc_dai_prepare(snd_soc_rtd_to_codec(rtd, 0), substream);
++		if (ret < 0)
++			return ret;
++	}
+ 
+ 	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
+ }
