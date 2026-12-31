@@ -6,7 +6,7 @@
 # The kernel CI archives _commit and builds this recipe on native Arch Linux ARM.
 pkgname=linux-spx-mainline
 _commit=20c34494e31b8cb410a65007c5b412d5a9c34e7b
-pkgver=7.3rc2.20261231
+pkgver=7.3rc2.20261231.2
 pkgrel=1
 pkgdesc='Surface Pro X mainline kernel, modules and DTB (verification build)'
 arch=('aarch64')
@@ -34,6 +34,7 @@ source=("linux-spx-${_commit:0:12}.tar.zst"
         '0017-spx-ath10k-mgmt-mic-dma.patch'
         '0018-spx-capture-port-first.patch'
         '0019-spx-usbc-second-port-dp.patch'
+        '0020-spx-dp-audio.patch'
         'fastrpc-sdsp-probe-quarantine.patch'
         'venus-decoder-fault-20261130-0001.patch'
         'venus-decoder-fault-20261130-0002.patch'
@@ -64,6 +65,7 @@ sha256sums=('SKIP'
             'f506cc3370817eafcf6d3033c4c5ffb8a17d7bfedcd7588c0c1d953cb5688aae'
             'ab1b6d9d6dfd8cb9698a42dc1a32392133c518ff65c55b4172c9bf8b1ac64b36'
             'c1f84bc4ae115c82d67cf09a0bfcc29bb109ed6be774a2cc299feaf0837561e2'
+            'b957237cbb434134df64d0c5c480f92dfe8f620684892a39d0afe346bcb59558'
             '3bcb77f2cfaed723b26e1880e3723559ccd4e0bd58e34b290c4360ed441a9941'
             '973cb3c6a212dbe02bc00354824465b4260863905279d54f32e36b5a17be8960'
             'ce1e1aa5e680449685a509da3774a5de68f8c6ff8c60a1aeaca9131dd09af379'
@@ -73,7 +75,7 @@ sha256sums=('SKIP'
             'd7d07bc59aa842136a744ba9dafdf41c3263781dc763debf989ff05614ec4e68'
             '3d6c57e0730c19c91e74cd47c3994b617d041b03a2bc3cba4e8dfa4af9655122'
             '65e1ef2b36652d522ba4a741c2aa7f3a833f78fa2df3ce0c739d06a0f30f1345'
-            '60f348e7efb247bf2123fca8494d38d0c4cf84028276342d157ce3af4b991ced')
+            '3a0beee75aab422a83f284ed84b24e68461387964ef94e25a07ed9ad4db360af')
 
 prepare() {
   local file key
@@ -135,6 +137,10 @@ check() {
   # Both USB-C ports carry video.
   for node in ae90000 ae98000; do
     [[ $(fdtget -t s "$dtb" "/soc@0/display-subsystem@ae00000/displayport-controller@$node" status) == okay ]] || return 1
+  done
+  # Both of them carry sound.
+  for node in 0 1; do
+    [[ $(fdtget -t s "$dtb" "/sound/displayport$node-dai-link" link-name) == "DisplayPort$node Playback" ]] || return 1
   done
   for node in /thermal-zones/cluster{0,1}-thermal/trips/cluster-passive; do
     [[ $(fdtget -t u "$dtb" "$node" temperature) == 75000 ]] || return 1
