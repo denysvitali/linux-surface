@@ -1,0 +1,37 @@
+Subject: [PATCH] drm/msm/dp: notify SPX audio before pushing the link idle
+
+On display reset the last playback write can remain outstanding, making
+the retained PCM return -EBUSY on reopen. Request shutdown with the link
+still active. The existing bounded wait clears audio_enabled, making the
+later notification a no-op. Leave the failed-enable clock guard intact.
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -8,6 +8,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/debugfs.h>
+ #include <linux/component.h>
++#include <linux/of.h>
+ #include <linux/of_irq.h>
+ #include <linux/phy/phy.h>
+ #include <linux/delay.h>
+@@ -1475,8 +1476,17 @@
+ 	guard(mutex)(&msm_dp_display->event_mutex);
+ 
+ 	/* A failed enable can leave the main link clocks off. */
+-	if (dp->power_on)
++	if (dp->power_on) {
++		/*
++		 * The retained SPX playback session cannot rewind while the
++		 * DSP owns buffers. Let the feeder stop before link idle.
++		 * Post-disable still handles paths that skip this step.
++		 */
++		if (!dp->is_edp && of_machine_is_compatible("microsoft,surface-pro-x"))
++			msm_dp_display_audio_notify_disable(msm_dp_display);
++
+ 		msm_dp_ctrl_push_idle(msm_dp_display->ctrl);
++	}
+ }
+ 
+ static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)

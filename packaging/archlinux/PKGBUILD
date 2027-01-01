@@ -7,7 +7,7 @@
 pkgname=linux-spx-mainline
 _commit=20c34494e31b8cb410a65007c5b412d5a9c34e7b
 pkgver=7.3rc2.20270101
-pkgrel=1
+pkgrel=2
 pkgdesc='Surface Pro X mainline kernel, modules and DTB (verification build)'
 arch=('aarch64')
 url='https://github.com/linux-surface/kernel'
@@ -36,6 +36,7 @@ source=("linux-spx-${_commit:0:12}.tar.zst"
         '0019-spx-usbc-second-port-dp.patch'
         '0020-spx-dp-audio.patch'
         '0021-spx-dp-audio-order.patch'
+        '0022-spx-dp-audio-disable.patch'
         'fastrpc-sdsp-probe-quarantine.patch'
         'venus-decoder-fault-20261130-0001.patch'
         'venus-decoder-fault-20261130-0002.patch'
@@ -68,6 +69,7 @@ sha256sums=('SKIP'
             'c1f84bc4ae115c82d67cf09a0bfcc29bb109ed6be774a2cc299feaf0837561e2'
             '128452ab9117e1f8952ea1af634f5ceb087bd6a6d909875568b2ab4361511b09'
             'f1bf517b33b3d2f183e777694319b332766ec6d25f17799d240bde1cbed5d520'
+            'ba3607bb05a9b2b1f9a140b986d0394bc225585b5fec666b11757ce2933d4599'
             '3bcb77f2cfaed723b26e1880e3723559ccd4e0bd58e34b290c4360ed441a9941'
             '973cb3c6a212dbe02bc00354824465b4260863905279d54f32e36b5a17be8960'
             'ce1e1aa5e680449685a509da3774a5de68f8c6ff8c60a1aeaca9131dd09af379'
@@ -77,7 +79,7 @@ sha256sums=('SKIP'
             'd7d07bc59aa842136a744ba9dafdf41c3263781dc763debf989ff05614ec4e68'
             '3d6c57e0730c19c91e74cd47c3994b617d041b03a2bc3cba4e8dfa4af9655122'
             '65e1ef2b36652d522ba4a741c2aa7f3a833f78fa2df3ce0c739d06a0f30f1345'
-            '9705de51f8b7c2c379ddf73ea2a77c518d431c3e1bb365e1da8e5e93a901e3f7')
+            'f32dd4e5df9976576c7804ee2018e873b755f6bd7a04dd98e07df68f401c7466')
 
 prepare() {
   local file key
